@@ -1,17 +1,17 @@
 [package]
-name = "bandua-core"
-version = "0.2.0"
+name = "kaola-core"
+version = "0.1.0"
 edition = "2021"
-authors = ["Domingo Olmo Martin"]
+authors = ["Domingo Olmo Martin (Bandua)", "考拉考卡 contributors"]
 license = "MIT"
-description = "Bandua, moteur de déchargement de rushes : copie multi-destinations, hash, vérification, log, MHL, PDF"
+description = "考拉考卡 copy engine (based on Bandua by Domingo Olmo Martin): card recognition, flat copy, checksums, MHL, HTML report"
 
 [lib]
-name = "bandua_core"
+name = "kaola_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "bandua-cli"
+name = "kaola-cli"
 path = "src/bin/cli.rs"
 
 [dependencies]

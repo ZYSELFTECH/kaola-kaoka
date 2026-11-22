@@ -42,14 +42,19 @@
 
 ## 待定
 
-- 基于 Bandua 改，还是只借用组件自己写核心（等代码审查结论）。
 - 静帧默认取哪一帧（中间帧 / 第一帧 / 指定秒数）；是否同时出 DNG 和 JPG。
 - 需要真实 FX5 样片验证解码和元数据读取。
 
 ## 开发
 
 - 代码基于 Bandua v0.2.0（提交 79e7537，保留了原作者的 git 历史）。远程仓库叫 `upstream`，推送已禁用。我们的改动在 `kaola-v1` 分支；`main` 保持 Bandua 原样。Bandua 原作者的工作说明存档在 `docs/upstream-bandua-CLAUDE.md`，那是写给原作者的，不适用于本项目。
-- Rust 装在 `~/.cargo`（用前 `export PATH="$HOME/.cargo/bin:$PATH"`）。引擎测试：`cargo test -p bandua-core`。
+- Rust 装在 `~/.cargo`（用前 `export PATH="$HOME/.cargo/bin:$PATH"`）。引擎包名 `kaola-core`，测试：`cargo test -p kaola-core`。
+- 引擎结构（`core/src/`）：`card.rs` 读索尼 MEDIAPRO 认卡；`plan.rs` 盘点文件（视频/照片/附属/缩略图/系统/其他）并决定拷贝路径（摊平、分流、重名加 `_2`）；`history.rs` 拷卡记录 `.kaola.json` 与查重；`lib.rs` 拷贝流程（快速/严谨两档、对账、补校验 `reverify_folder`）；`report.rs` MHL 1.1 + 网页报告；`tests.rs` 端到端测试。`hash.rs`、`rawio.rs` 来自 Bandua，未改。
+- 拷贝安全规则（来自 Bandua，必须保持）：先写 `.kaola-part`，核对通过才改正式名，否则改成 `.校验失败`；严谨模式绕过系统缓存回读；拷贝前后检查卡上文件是否变化；旧文件永不覆盖。新增情况都要配故障模拟测试。
+- 摊平只用于结构确定的素材：索尼目录里的片段、照片、单文件视频。RED .RDC、图像序列这类「一条片段是一个文件夹」的保留片段文件夹。不认识的文件一律拷到「其他/」，保留卡上路径。
+- 命令行：`target/debug/kaola-cli <卡> <目标> [--verify fast|full] [--only video|photo] [--skip-duplicates] [--json]`，以及 `--scan <卡>`、`--check-dups <卡> <目标>`、`--reverify <拷贝文件夹>`。样例输出放 `testdata/out/`（不进 git），预览用 `.claude/launch.json` 里的 `kaola-report-preview`。
+- 速度实测（2026-11-22，真卡 A001C2UL 13.85 GB → 内置硬盘，快速模式，各 4 次）：轮流读写平均约 268 MB/s，读写同时进行约 277 MB/s，差别在波动范围内，所以没采用读写同时进行。瓶颈是读卡器：单独读只有 235–255 MB/s（CFexpress A 正常 700–800 MB/s，读卡器可能接在 5 Gb/s 的口上）。拷到慢速机械移动硬盘时读写同时进行可能有用，遇到再测。
+- `src-tauri/` 还是 Bandua 的 App 外壳，尚未接新引擎（阶段三做），目前编译不过。
 - 样例卡：`python3 -I testdata/make_sample_cards.py`，生成到 `testdata/cards/`（不进 git）。`A001TEST` 仿 FX5 卡结构，`A7_MIXED` 仿索尼微单照片 + 视频卡。内容是随机数据，不含任何真实素材。
 - 界面：`ui/index.html` + `style.css` + `strings.js`（中文文字）+ `app.js`（界面逻辑）+ `demo.js`（演示后端）。在普通浏览器里打开时自动用演示后端，左下角有「演示控制」可切换场景；在 App 里时会用真后端（阶段三接入）。预览：`.claude/launch.json` 里的 `kaola-ui-demo`。
 - 设计数值来自 insblocks：`insblocks/Apps/InsBlocksMac/Design/DesignSystem.swift`、`insblocks/docs/UI-design.md`。数据之间用全角空白（U+2003）分隔，不用「·」。

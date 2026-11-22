@@ -10,7 +10,7 @@ description = "Déchargement de rushes avec vérification par hash"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-bandua-core = { path = "../core" }
+kaola-core = { path = "../core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"

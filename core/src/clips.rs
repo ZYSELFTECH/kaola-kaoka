@@ -64,14 +64,24 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
 }
 
-/// Motif de nommage ARRI : A001C001_230101_R1AB
+/// Motif de nommage ARRI : A001C001_230101_R1AB.
+/// Sony cine cameras use a close pattern without the reel part (A001C001_261122AB), so the
+/// "_dddddd_" date block followed by another underscore is required.
 fn looks_arri(name: &str) -> bool {
     let b = name.as_bytes();
-    b.len() >= 8
+    b.len() >= 17
         && b[0].is_ascii_uppercase()
         && b[1..4].iter().all(u8::is_ascii_digit)
         && b[4] == b'C'
         && b[5..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'_'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'_'
+}
+
+/// Sony card folders: X-OCN cine cards (A001_CINE), XDCAM (XDROOT), Alpha/FX (M4ROOT).
+fn looks_sony(up: &str) -> bool {
+    up.contains("M4ROOT") || up.contains("XDROOT") || up.split('/').next().is_some_and(|top| top.ends_with("_CINE"))
 }
 
 fn guess_brand(rel: &str) -> Brand {
@@ -81,9 +91,11 @@ fn guess_brand(rel: &str) -> Brand {
         Brand::Red
     } else if e == "braw" {
         Brand::Blackmagic
+    } else if looks_sony(&up) {
+        Brand::Sony
     } else if e == "ari" || e == "arx" || looks_arri(file_name(rel)) {
         Brand::Arri
-    } else if up.contains("M4ROOT") || up.contains("XDROOT") || up.starts_with("PRIVATE/") {
+    } else if up.starts_with("PRIVATE/") {
         Brand::Sony
     } else if up.contains("GOPRO") {
         Brand::GoPro
@@ -101,11 +113,12 @@ pub fn group_clips(files: &[(String, u64)]) -> Vec<Clip> {
     // clé = chemin du clip ; valeur = clip en construction
     let mut clips: BTreeMap<String, Clip> = BTreeMap::new();
 
-    // Dossiers contenant des séquences d'images (ARRIRAW .ari, DNG, etc.)
+    // Dossiers contenant des séquences d'images (ARRIRAW .ari, CinemaDNG).
+    // DNG files under DCIM are still photos (phones, stills cameras), not a sequence.
     let mut seq_count: BTreeMap<&str, usize> = BTreeMap::new();
     for (rel, _) in files {
         let e = ext(rel);
-        if e == "ari" || e == "dng" {
+        if e == "ari" || (e == "dng" && !rel.to_ascii_uppercase().contains("DCIM/")) {
             *seq_count.entry(parent(rel)).or_default() += 1;
         }
     }

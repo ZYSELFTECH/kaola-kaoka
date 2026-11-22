@@ -1,0 +1,400 @@
+//! End-to-end tests of the copy engine on generated cards.
+//! The first six scenarios come from Bandua and keep its failure cases.
+
+use super::*;
+use crate::plan::tests::{fx5_card, mixed_card, tmp};
+use walkdir::WalkDir;
+
+/// Card without an index: one RED file (size not aligned), a metadata file, an empty text file.
+fn card(root: &Path) -> PathBuf {
+    let src = root.join("A001_RED");
+    let clip = src.join("A001_C001_1106AB.RDM/A001_C001_1106AB_001.R3D");
+    fs::create_dir_all(clip.parent().unwrap()).unwrap();
+    fs::write(&clip, (0..3_000_123u32).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+    fs::write(src.join("A001_C001_1106AB.RDM/A001_C001_1106AB.RTN"), b"meta").unwrap();
+    fs::write(src.join("notes.txt"), b"").unwrap();
+    src
+}
+
+fn dests(root: &Path, n: usize) -> Vec<PathBuf> {
+    (0..n)
+        .map(|i| {
+            let d = root.join(format!("dest{i}"));
+            fs::create_dir_all(&d).unwrap();
+            d
+        })
+        .collect()
+}
+
+fn leftovers(dir: &Path) -> Vec<String> {
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(PART_SUFFIX) || n.ends_with(BAD_SUFFIX))
+        .collect()
+}
+
+/// Every file reported as copied is byte-identical to the card file.
+fn assert_copies_match(s: &Summary) {
+    for d in &s.dest_dirs {
+        for f in s.files.iter().filter(|f| f.ok) {
+            assert_eq!(fs::read(d.join(&f.dest)).unwrap(), fs::read(s.job.source.join(&f.rel)).unwrap(), "{}", f.dest);
+        }
+        assert!(leftovers(d).is_empty(), "{:?}", leftovers(d));
+    }
+}
+
+fn quiet() -> impl FnMut(Event) {
+    |_| {}
+}
+
+// ------------------------------------------------------------------ scenarios kept from Bandua
+
+#[test]
+fn full_mode_two_destinations() {
+    let root = tmp("full2");
+    let src = card(&root);
+    let mut job = Job::new(&src, dests(&root, 2));
+    job.verify = Verify::Full;
+    job.source_reread = true;
+    let mut work = 0;
+    let mut done = 0;
+    let s = run(&job, &AtomicBool::new(false), &mut |e| match e {
+        Event::Started { work_bytes, total_bytes, .. } => {
+            assert_eq!(work_bytes, total_bytes * 4); // copy + 2 read-backs + second card read
+            work = work_bytes;
+        }
+        Event::Progress { done: d, .. } => done = d,
+        _ => {}
+    })
+    .unwrap();
+    assert!(s.success(), "{:?}", s.files.iter().filter(|f| !f.ok).collect::<Vec<_>>());
+    assert_eq!(done, work);
+    assert_eq!(s.level, Level::Full);
+    assert_copies_match(&s);
+    for d in &s.dest_dirs {
+        let (n, errs) = verify_folder(d, &AtomicBool::new(false)).unwrap();
+        assert_eq!((n, errs.len()), (3, 0));
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fast_mode_reads_the_card_once() {
+    let root = tmp("fast");
+    let src = card(&root);
+    let job = Job::new(&src, dests(&root, 1));
+    let s = run(&job, &AtomicBool::new(false), &mut |e| {
+        if let Event::Started { work_bytes, total_bytes, .. } = e {
+            assert_eq!(work_bytes, total_bytes);
+        }
+    })
+    .unwrap();
+    assert!(s.success());
+    assert_eq!(s.level, Level::Fast);
+    assert!(!s.uncached);
+    assert_copies_match(&s);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The reader returns different data on the second read (same size, same date).
+#[test]
+fn unstable_reader_is_detected() {
+    fn flip(p: &Path) {
+        if p.extension().is_some_and(|e| e == "R3D") {
+            let mt = filetime::FileTime::from_last_modification_time(&fs::metadata(p).unwrap());
+            let mut data = fs::read(p).unwrap();
+            data[1_234_567] ^= 0x01;
+            fs::write(p, data).unwrap();
+            filetime::set_file_mtime(p, mt).unwrap();
+        }
+    }
+    let root = tmp("unstable");
+    let src = card(&root);
+    let mut job = Job::new(&src, dests(&root, 1));
+    job.verify = Verify::Full;
+    job.source_reread = true;
+    BEFORE_REREAD.with(|c| c.set(Some(flip)));
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    BEFORE_REREAD.with(|c| c.set(None));
+    assert!(!s.success());
+    let bad: Vec<_> = s.files.iter().filter(|f| !f.ok).collect();
+    assert_eq!(bad.len(), 1);
+    assert_eq!(bad[0].error.as_deref(), Some(tr("zh", "err_src_unstable")));
+    // the doubtful copy is marked, never presented as good
+    assert_eq!(leftovers(&s.dest_dirs[0]).len(), 1);
+    assert!(!s.dest_dirs[0].join(&bad[0].dest).exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The camera (or someone) writes to the card during the copy, in both modes.
+#[test]
+fn source_changes_are_detected() {
+    for verify in [Verify::Fast, Verify::Full] {
+        let root = tmp(&format!("changes-{verify:?}"));
+        let src = card(&root);
+        let src2 = src.clone();
+        let mut job = Job::new(&src, dests(&root, 1));
+        job.verify = verify;
+        let s = run(&job, &AtomicBool::new(false), &mut |e| {
+            if let Event::File { index: 0, .. } = e {
+                // a file not copied yet grows, a new file appears
+                fs::write(src2.join("notes.txt"), b"ajout").unwrap();
+                fs::write(src2.join("A001_C002_1106XY.RDM.txt"), b"nouveau").unwrap();
+            }
+        })
+        .unwrap();
+        assert!(!s.success() && !s.ok);
+        let bad: Vec<_> = s.files.iter().filter(|f| !f.ok).map(|f| f.rel.as_str()).collect();
+        assert_eq!(bad, vec!["notes.txt"]);
+        assert_eq!(s.source_changes.len(), 1, "{:?}", s.source_changes);
+        assert!(s.source_changes[0].contains("A001_C002_1106XY.RDM.txt"));
+        assert!(leftovers(&s.dest_dirs[0]).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// A card file changed after it was copied successfully.
+#[test]
+fn change_after_copy_is_detected() {
+    let root = tmp("after");
+    let src = card(&root);
+    let src2 = src.clone();
+    let s = run(&Job::new(&src, dests(&root, 1)), &AtomicBool::new(false), &mut |e| {
+        if let Event::FileResult { index: 0, result } = e {
+            fs::write(src2.join(&result.rel), b"ecrase").unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(s.files_failed, 0);
+    assert!(!s.success());
+    assert_eq!(s.source_changes.len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Re-verification after a fast copy: damaged file, removed file, added file.
+#[test]
+fn reverify_finds_damage_after_fast_copy() {
+    let root = tmp("reverify");
+    let src = card(&root);
+    let s = run(&Job::new(&src, dests(&root, 1)), &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success());
+    let dir = &s.dest_dirs[0];
+    let ok = reverify_folder(dir, "zh", &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(ok.ok && ok.extra.is_empty(), "{:?}", ok.extra);
+    assert_eq!((ok.checked, ok.files_ok), (3, 3));
+    // the record now says the copy was read back
+    assert!(history::load(dir).unwrap().sessions.iter().all(|x| x.verified_at.is_some()));
+
+    let r3d = dir.join("A001_C001_1106AB_001.R3D");
+    let mut data = fs::read(&r3d).unwrap();
+    data[10] ^= 0xff;
+    fs::write(&r3d, data).unwrap();
+    fs::remove_file(dir.join("其他/notes.txt")).unwrap();
+    fs::write(dir.join("ajout.txt"), b"x").unwrap();
+    fs::write(dir.join("视频外.mov"), b"x").unwrap();
+    let bad = reverify_folder(dir, "zh", &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(!bad.ok);
+    assert_eq!((bad.files_ok, bad.missing, bad.mismatched), (1, 1, 1));
+    // files nobody listed are reported, whatever their type
+    assert_eq!(bad.extra, vec!["ajout.txt".to_string(), "视频外.mov".to_string()]);
+    assert_eq!(bad.reports.len(), 1);
+    assert!(bad.reports.iter().all(|p| p.exists()));
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ------------------------------------------------------------------ 考拉考卡
+
+#[test]
+fn fast_mode_catches_a_short_copy() {
+    fn truncate(p: &Path) {
+        if p.to_string_lossy().contains(".R3D") {
+            let f = OpenOptions::new().write(true).open(p).unwrap();
+            f.set_len(1000).unwrap();
+        }
+    }
+    let root = tmp("short");
+    let src = card(&root);
+    AFTER_WRITE.with(|c| c.set(Some(truncate)));
+    let s = run(&Job::new(&src, dests(&root, 1)), &AtomicBool::new(false), &mut quiet()).unwrap();
+    AFTER_WRITE.with(|c| c.set(None));
+    assert!(!s.success());
+    let bad: Vec<_> = s.files.iter().filter(|f| !f.ok).collect();
+    assert_eq!(bad.len(), 1);
+    assert!(bad[0].error.as_deref().unwrap().contains("1000"), "{:?}", bad[0].error);
+    assert!(!s.dest_dirs[0].join(&bad[0].dest).exists());
+    assert_eq!(leftovers(&s.dest_dirs[0]).len(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fx5_card_end_to_end() {
+    let root = tmp("fx5e2e");
+    let src = fx5_card(&root, "A001TEST", 4);
+    let mut job = Job::new(&src, dests(&root, 1));
+    job.project = "测试项目".into();
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success(), "{:?}", s.files.iter().filter(|f| !f.ok).collect::<Vec<_>>());
+    assert!(s.folder_name.ends_with("_测试项目_A001TEST"), "{}", s.folder_name);
+    assert_eq!(s.card_model.as_deref(), Some("FX5"));
+    assert_eq!(s.items.len(), 4);
+    assert!(s.items.iter().all(|i| i.ok && i.copied && !i.skipped));
+    assert_copies_match(&s);
+    let dir = &s.dest_dirs[0];
+    let mut names: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names.len(), 4 * 2 + 3, "{names:?}"); // clips + sidecars, MHL, report, record
+    assert!(names.contains(&history::RECORD_FILE.to_string()));
+    assert!(names.contains(&format!("{}.mhl", s.folder_name)));
+    assert!(names.contains(&format!("{}_报告.html", s.folder_name)));
+    assert!(!names.iter().any(|n| n.contains("Thmbnl") || n.contains("MEDIAPRO") || n == "PRIVATE"));
+    let rec = history::load(dir).unwrap();
+    assert_eq!(rec.sessions.len(), 1);
+    assert_eq!(rec.sessions[0].files.len(), 8);
+    let html = fs::read_to_string(dir.join(format!("{}_报告.html", s.folder_name))).unwrap();
+    assert!(html.contains("A001C001_261122AB") && html.contains("data:image/jpeg;base64,"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn duplicates_skip_append_or_copy_again() {
+    let root = tmp("dups");
+    let src = fx5_card(&root, "A001DUP", 5);
+    let dest = dests(&root, 1);
+    // first copy: clips 4 and 5 are not on the card yet (moved away, dates kept)
+    let away = root.join("away");
+    fs::create_dir_all(&away).unwrap();
+    for i in [4, 5] {
+        let name = format!("A001C{i:03}_261122AB");
+        fs::rename(src.join(format!("A001DUP_CINE/Clip/{name}")), away.join(&name)).unwrap();
+    }
+    let s1 = run(&Job::new(&src, dest.clone()), &AtomicBool::new(false), &mut quiet()).unwrap();
+    // the camera index lists 5 clips, only 3 were on the card: the copy is not a success
+    assert_eq!(s1.missing.len(), 2, "{:?}", s1.missing);
+    assert!(!s1.success());
+    assert_eq!(s1.files_ok, 6);
+    let first_dir = s1.dest_dirs[0].clone();
+    let old_file = first_dir.join("A001C001_261122AB.mxf");
+    let old_mtime = fs::metadata(&old_file).unwrap().modified().unwrap();
+
+    // the new clips are back on the card
+    for i in [4, 5] {
+        let name = format!("A001C{i:03}_261122AB");
+        fs::rename(away.join(&name), src.join(format!("A001DUP_CINE/Clip/{name}"))).unwrap();
+    }
+    let inv = scan(&src).unwrap();
+    let job = Job::new(&src, dest.clone());
+    let dup = check_duplicates(&job, &inv, &dest[0]).unwrap();
+    assert_eq!(dup.items.len(), 3);
+    assert_eq!(dup.fresh_items.len(), 2);
+    assert_eq!(dup.folder, first_dir);
+
+    // "跳过重复的": only the new clips, into the same folder
+    let mut add = job.clone();
+    add.skip_items = dup.items.clone();
+    add.append_to = Some(dup.folder_name.clone());
+    let s2 = run(&add, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s2.success(), "{:?} {:?}", s2.missing, s2.source_changes);
+    assert_eq!(s2.files_ok, 4);
+    assert_eq!(s2.session, 2);
+    assert_eq!(s2.dest_dirs[0], first_dir);
+    assert_eq!(s2.items.iter().filter(|i| i.skipped).count(), 3);
+    assert_eq!(fs::metadata(&old_file).unwrap().modified().unwrap(), old_mtime);
+    assert!(first_dir.join(format!("{}_第2次.mhl", s2.folder_name)).exists());
+    assert!(first_dir.join(format!("{}_报告_第2次.html", s2.folder_name)).exists());
+    assert!(!fs::read_dir(&first_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("_2.")));
+    assert_eq!(history::load(&first_dir).unwrap().sessions.len(), 2);
+    // both lists together cover the whole folder
+    let (n, errs) = verify_folder(&first_dir, &AtomicBool::new(false)).unwrap();
+    assert_eq!((n, errs.len()), (10, 0));
+
+    // now everything is a duplicate
+    let dup = check_duplicates(&job, &scan(&src).unwrap(), &dest[0]).unwrap();
+    assert_eq!((dup.items.len(), dup.fresh_items.len()), (5, 0));
+    // skipping everything writes nothing at all
+    let mut none = job.clone();
+    none.skip_items = dup.items.clone();
+    none.append_to = Some(dup.folder_name.clone());
+    let before: Vec<_> = fs::read_dir(&first_dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    let s = run(&none, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert_eq!((s.total_files, s.files_ok), (0, 0));
+    assert!(s.reports.is_empty());
+    assert_eq!(fs::read_dir(&first_dir).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>(), before);
+    // "全部重新拷": a new folder next to the first one
+    let s3 = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s3.success());
+    assert_ne!(s3.dest_dirs[0], first_dir);
+    assert!(s3.dest_dirs[0].file_name().unwrap().to_string_lossy().ends_with("_2"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mixed_card_is_split_and_filtered() {
+    let root = tmp("mixede2e");
+    let src = mixed_card(&root);
+    let s = run(&Job::new(&src, dests(&root, 1)), &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success(), "{:?}", s.files.iter().filter(|f| !f.ok).collect::<Vec<_>>());
+    let dir = &s.dest_dirs[0];
+    for p in ["视频/C0001.MP4", "视频/C0001M01.XML", "照片/DSC00001.ARW", "照片/DSC00004.JPG", "其他/PRIVATE/M4ROOT/SUB/C0001S03.MP4"] {
+        assert!(dir.join(p).is_file(), "{p}");
+    }
+    assert_copies_match(&s);
+
+    let mut only_photos = Job::new(&src, dests(&root, 1));
+    only_photos.filter = Filter::Photo;
+    only_photos.destinations = vec![root.join("photos")];
+    fs::create_dir_all(root.join("photos")).unwrap();
+    let s = run(&only_photos, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success());
+    assert_eq!(s.files_ok, 6);
+    assert!(s.files.iter().all(|f| !f.dest.contains('/')));
+
+    let mut en = Job::new(&src, vec![root.join("en")]);
+    fs::create_dir_all(root.join("en")).unwrap();
+    en.lang = "en".into();
+    let s = run(&en, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.dest_dirs[0].join("Video/C0001.MP4").is_file());
+    assert!(s.dest_dirs[0].join(format!("{}_report.html", s.folder_name)).is_file());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn retry_copies_only_the_failed_clip() {
+    let root = tmp("retry");
+    let src = fx5_card(&root, "A001RTY", 3);
+    let dest = dests(&root, 1);
+    let s1 = run(&Job::new(&src, dest.clone()), &AtomicBool::new(false), &mut quiet()).unwrap();
+    let dir = s1.dest_dirs[0].clone();
+    // pretend clip 2 failed: its files are not in the folder
+    let id = s1.items[1].id.clone();
+    for f in s1.files.iter().filter(|f| f.item == Some(1)) {
+        fs::remove_file(dir.join(&f.dest)).unwrap();
+    }
+    let mut retry = Job::new(&src, dest);
+    retry.only_items = Some(vec![id]);
+    retry.append_to = Some(s1.folder_name.clone());
+    let s2 = run(&retry, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s2.success(), "{:?}", s2.files);
+    assert_eq!(s2.files_ok, 2);
+    assert_eq!(s2.items.len(), 1);
+    assert!(dir.join("A001C002_261122AB.mxf").is_file());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancelling_leaves_no_partial_file() {
+    let root = tmp("cancel");
+    let src = fx5_card(&root, "A001CXL", 4);
+    let flag = AtomicBool::new(false);
+    let s = run(&Job::new(&src, dests(&root, 1)), &flag, &mut |e| {
+        if let Event::FileResult { index: 2, .. } = e {
+            flag.store(true, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    assert!(s.cancelled && !s.success());
+    assert_eq!(s.files_ok, 3);
+    assert!(leftovers(&s.dest_dirs[0]).is_empty());
+    let _ = fs::remove_dir_all(&root);
+}

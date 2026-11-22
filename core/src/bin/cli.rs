@@ -1,89 +1,170 @@
-//! Outil en ligne de commande pour tester le moteur sans interface.
-//! bandua-cli <source> <dest1> [dest2 ...] [--project X] [--day J01] [--camera A] [--card A001] [--algo xxh64|xxh3|md5|sha1] [--single-read]
-//! bandua-cli --verify <fichier.mhl>
+//! Command-line tool to drive the engine without the interface (tests, scripts).
+//!
+//!   kaola-cli <card> <dest> [dest…] [options]      copy a card
+//!   kaola-cli --scan <card>                        list what is on the card (JSON)
+//!   kaola-cli --check-dups <card> <dest>           earlier copies of this card in <dest> (JSON)
+//!   kaola-cli --reverify <copy folder>             read a copy back and compare checksums
+//!
+//! Copy options:
+//!   --project NAME        project name in the folder name
+//!   --verify fast|full    fast (default) or full read-back
+//!   --reread              read the card twice
+//!   --only video|photo    copy one kind only
+//!   --no-split            keep videos and photos in the same folder
+//!   --layout flat|mirror  flat (default) or an exact copy of the card's folders
+//!   --skip-duplicates     leave out clips already copied to the first destination, add the rest to that copy
+//!   --algo xxh64|xxh3|md5|sha1
+//!   --lang zh|en
+//!   --json                print the summary as JSON on stdout (messages go to stderr)
 
-use bandua_core::{run, verify_mhl, Algo, Event, Job};
+use kaola_core::{check_duplicates, reverify_folder, run, scan, Algo, Event, Filter, Job, Layout, Verify};
 use std::path::PathBuf;
+use std::process::exit;
 use std::sync::atomic::AtomicBool;
+
+fn usage(msg: &str) -> ! {
+    eprintln!("{msg}");
+    eprintln!("usage: kaola-cli <card> <dest> [dest…] [--project X] [--verify fast|full] [--reread] [--only video|photo] [--no-split] [--layout flat|mirror] [--skip-duplicates] [--algo xxh64|xxh3|md5|sha1] [--lang zh|en] [--json]");
+    eprintln!("       kaola-cli --scan <card> | --check-dups <card> <dest> | --reverify <folder>");
+    exit(2)
+}
+
+fn print_json<T: serde::Serialize>(v: &T) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cancel = AtomicBool::new(false);
-    if args.first().map(|s| s.as_str()) == Some("--verify") {
-        let mhl = PathBuf::from(args.get(1).expect("chemin du .mhl"));
-        match verify_mhl(&mhl, &cancel) {
-            Ok((n, errs)) if errs.is_empty() => println!("OK : {n} fichiers re-vérifiés"),
-            Ok((n, errs)) => {
-                println!("{n} fichiers, {} erreur(s) :", errs.len());
-                errs.iter().for_each(|e| println!("  {e}"));
-                std::process::exit(1);
+    match args.first().map(String::as_str) {
+        Some("--scan") => {
+            let card = args.get(1).unwrap_or_else(|| usage("--scan needs a card path"));
+            match scan(&PathBuf::from(card)) {
+                Ok(inv) => print_json(&inv),
+                Err(e) => usage(&e),
             }
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(2)
-            }
+            return;
         }
-        return;
-    }
-    let mut pos = vec![];
-    let mut job = Job {
-        source: PathBuf::new(),
-        destinations: vec![],
-        project: String::new(),
-        day: String::new(),
-        camera: String::new(),
-        card: String::new(),
-        operator: String::new(),
-        notes: String::new(),
-        algo: Algo::Xxh64,
-        lang: "fr".into(),
-        source_reread: true,
-    };
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--project" => job.project = it.next().unwrap_or_default(),
-            "--day" => job.day = it.next().unwrap_or_default(),
-            "--camera" => job.camera = it.next().unwrap_or_default(),
-            "--card" => job.card = it.next().unwrap_or_default(),
-            "--operator" => job.operator = it.next().unwrap_or_default(),
-            "--notes" => job.notes = it.next().unwrap_or_default(),
-            "--single-read" => job.source_reread = false,
-            "--lang" => job.lang = it.next().unwrap_or_else(|| "fr".into()),
-            "--algo" => {
-                job.algo = match it.next().as_deref() {
-                    Some("xxh3") => Algo::Xxh3,
-                    Some("md5") => Algo::Md5,
-                    Some("sha1") => Algo::Sha1,
-                    _ => Algo::Xxh64,
+        Some("--check-dups") => {
+            let (Some(card), Some(dest)) = (args.get(1), args.get(2)) else { usage("--check-dups needs a card and a destination") };
+            let inv = scan(&PathBuf::from(card)).unwrap_or_else(|e| usage(&e));
+            let job = Job::new(card, vec![PathBuf::from(dest)]);
+            print_json(&check_duplicates(&job, &inv, &PathBuf::from(dest)));
+            return;
+        }
+        Some("--reverify") => {
+            let folder = args.get(1).unwrap_or_else(|| usage("--reverify needs a folder"));
+            let lang = if args.iter().any(|a| a == "en") { "en" } else { "zh" };
+            match reverify_folder(&PathBuf::from(folder), lang, &cancel, &mut |e| {
+                if let Event::Log { level, message } = e {
+                    eprintln!("[{level}] {message}");
+                }
+            }) {
+                Ok(r) => {
+                    println!("checked {} / {}, ok {}, missing {}, mismatched {}", r.checked, r.total_files, r.files_ok, r.missing, r.mismatched);
+                    exit(if r.ok { 0 } else { 1 });
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    exit(2)
                 }
             }
+        }
+        _ => {}
+    }
+
+    let mut pos: Vec<PathBuf> = vec![];
+    let mut job = Job::new(PathBuf::new(), vec![]);
+    let mut json = false;
+    let mut skip_dups = false;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
+        match a.as_str() {
+            "--project" => job.project = value("--project"),
+            "--operator" => job.operator = value("--operator"),
+            "--notes" => job.notes = value("--notes"),
+            "--reread" => job.source_reread = true,
+            "--no-split" => job.split = false,
+            "--json" => json = true,
+            "--skip-duplicates" => skip_dups = true,
+            "--verify" => {
+                job.verify = match value("--verify").as_str() {
+                    "fast" => Verify::Fast,
+                    "full" => Verify::Full,
+                    other => usage(&format!("unknown verify mode: {other}")),
+                }
+            }
+            "--only" => {
+                job.filter = match value("--only").as_str() {
+                    "video" => Filter::Video,
+                    "photo" => Filter::Photo,
+                    other => usage(&format!("unknown kind: {other}")),
+                }
+            }
+            "--layout" => {
+                job.layout = match value("--layout").as_str() {
+                    "flat" => Layout::Flat,
+                    "mirror" => Layout::Mirror,
+                    other => usage(&format!("unknown layout: {other}")),
+                }
+            }
+            "--lang" => {
+                job.lang = match value("--lang").as_str() {
+                    l @ ("zh" | "en") => l.to_string(),
+                    other => usage(&format!("unknown language: {other}")),
+                }
+            }
+            "--algo" => {
+                job.algo = match value("--algo").as_str() {
+                    "xxh64" => Algo::Xxh64,
+                    "xxh3" => Algo::Xxh3,
+                    "md5" => Algo::Md5,
+                    "sha1" => Algo::Sha1,
+                    other => usage(&format!("unknown checksum: {other}")),
+                }
+            }
+            s if s.starts_with("--") => usage(&format!("unknown option: {s}")),
             _ => pos.push(PathBuf::from(a)),
         }
     }
     if pos.len() < 2 {
-        eprintln!("usage : bandua-cli <source> <destination> [destination…] [options]");
-        std::process::exit(2);
+        usage("a card and at least one destination are needed");
     }
     job.source = pos.remove(0);
     job.destinations = pos;
+
+    if skip_dups {
+        let inv = scan(&job.source).unwrap_or_else(|e| usage(&e));
+        if let Some(d) = check_duplicates(&job, &inv, &job.destinations[0]) {
+            eprintln!("already copied: {} item(s) in {}", d.items.len(), d.folder_name);
+            job.skip_items = d.items;
+            job.skip_files = d.other_files;
+            job.append_to = Some(d.folder_name);
+        }
+    }
+
     let res = run(&job, &cancel, &mut |e| match e {
-        Event::Log { level, message } => println!("[{level}] {message}"),
-        Event::FileResult { result, .. } if !result.ok => println!("  ERREUR {}", result.rel),
+        Event::Log { level, message } => eprintln!("[{level}] {message}"),
+        Event::FileResult { result, .. } if !result.ok => eprintln!("  ERROR {}", result.rel),
         _ => {}
     });
     match res {
         Ok(s) => {
-            for r in &s.reports {
-                println!("rapport : {}", r.display());
+            if json {
+                print_json(&s);
+            } else {
+                for r in &s.reports {
+                    println!("report: {}", r.display());
+                }
             }
             if !s.success() {
-                std::process::exit(1);
+                exit(1);
             }
         }
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
+            exit(2);
         }
     }
 }

@@ -1,158 +1,48 @@
-//! Écriture des rapports dans chaque dossier de destination :
-//! <dossier>.mhl, <dossier>_log.txt, <dossier>_rapport.pdf, <dossier>.json
+//! Files written into each copy folder: the MHL checksum list and a self-contained HTML report.
+//! A later copy into the same folder adds `_第2次` lists and reports instead of replacing them.
 
-use crate::pdf::{fit, Font, Pdf, H, W};
 use crate::i18n::{date_fmt, fill, tr};
-use crate::{hb, ReverifyReport, Summary, APP_AUTHOR, APP_NAME, APP_VERSION};
-use chrono::{DateTime, Local, TimeZone};
+use crate::plan::{FileKind, Inventory, ItemKind};
+use crate::{hb, history, ReverifyReport, Summary, APP_NAME, APP_VERSION};
+use chrono::{DateTime, TimeZone};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn write_all(s: &Summary, dir: &Path, mtimes: &[Option<filetime::FileTime>]) -> Result<Vec<PathBuf>, String> {
+/// Embedded thumbnails stop after this many bytes, to keep the report light.
+const THUMB_BUDGET: usize = 12 * 1024 * 1024;
+
+pub fn write_all(s: &Summary, inv: &Inventory, dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let l = s.job.lang.as_str();
     let base = &s.folder_name;
+    let part = if s.session > 1 { format!("_{}", fill(tr(l, "session_suffix"), &[("n", s.session.to_string())])) } else { String::new() };
     let mut out = vec![];
-    let w = |name: String, data: Vec<u8>, out: &mut Vec<PathBuf>| -> Result<(), String> {
+    let mut w = |name: String, data: Vec<u8>| -> Result<(), String> {
         let p = dir.join(name);
         fs::write(&p, data).map_err(|e| format!("{} : {e}", p.display()))?;
         out.push(p);
         Ok(())
     };
-    let pdf_suffix = match s.job.lang.as_str() {
-        "en" => "report",
-        "es" => "informe",
-        _ => "rapport",
-    };
-    w(format!("{base}_{pdf_suffix}.pdf"), pdf_report(s), &mut out)?;
-    w(format!("{base}_log.txt"), log_text(s).into_bytes(), &mut out)?;
-    w(format!("{base}.mhl"), mhl(s, mtimes).into_bytes(), &mut out)?;
-    w(
-        format!("{base}.json"),
-        serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?,
-        &mut out,
-    )?;
+    if s.files.iter().any(|f| f.ok) {
+        w(format!("{base}{part}.mhl"), mhl(s).into_bytes())?;
+    }
+    w(format!("{base}_{}{part}.html", tr(l, "report_suffix")), html(s, inv).into_bytes())?;
     Ok(out)
 }
 
 fn user_host() -> (String, String) {
     let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_default();
+    let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
     (user, host)
 }
 
 fn duration(secs: f64) -> String {
     let s = secs.round() as u64;
     if s >= 3600 {
-        format!("{} h {:02} min {:02} s", s / 3600, (s % 3600) / 60, s % 60)
-    } else if s >= 60 {
-        format!("{} min {:02} s", s / 60, s % 60)
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
     } else {
-        format!("{s} s")
+        format!("{}:{:02}", s / 60, s % 60)
     }
-}
-
-/// Contrôles effectués, en une ligne : « copies relues sur le disque · carte lue deux fois · … »
-fn checks_line(s: &Summary) -> String {
-    let l = s.job.lang.as_str();
-    [
-        tr(l, if s.uncached { "chk_uncached" } else { "chk_cached" }),
-        tr(l, if s.job.source_reread { "chk_reread" } else { "chk_single" }),
-        tr(l, "chk_watch"),
-    ]
-    .join(" · ")
-}
-
-fn status_word(s: &Summary) -> &'static str {
-    let l = s.job.lang.as_str();
-    tr(l, if s.cancelled { "cancelled" } else if s.success() { "verified" } else { "errors" })
-}
-
-// ---------------------------------------------------------------- LOG
-
-fn log_text(s: &Summary) -> String {
-    let (user, host) = user_host();
-    let l = s.job.lang.as_str();
-    let j = &s.job;
-    let df = date_fmt(l);
-    let mut t = String::new();
-    let _ = writeln!(t, "{APP_NAME} {APP_VERSION} - {} - by {APP_AUTHOR}", tr(l, "log_title"));
-    let _ = writeln!(t, "{}", "=".repeat(72));
-    let row = |t: &mut String, k: &str, v: String| {
-        let _ = writeln!(t, "{:<18}: {v}", k);
-    };
-    row(&mut t, tr(l, "status"), status_word(s).into());
-    row(&mut t, tr(l, "folder"), s.folder_name.clone());
-    row(&mut t, tr(l, "project"), j.project.clone());
-    row(&mut t, tr(l, "day"), j.day.clone());
-    row(&mut t, tr(l, "camera"), format!("{} ({})", j.camera, s.brand));
-    row(&mut t, tr(l, "card"), j.card.clone());
-    row(&mut t, tr(l, "operator"), j.operator.clone());
-    row(&mut t, tr(l, "source"), j.source.display().to_string());
-    for (i, d) in s.dest_dirs.iter().enumerate() {
-        row(&mut t, &format!("{} {}", tr(l, "destination"), i + 1), d.display().to_string());
-    }
-    row(&mut t, tr(l, "algorithm"), j.algo.label().into());
-    row(&mut t, tr(l, "checks"), checks_line(s));
-    row(&mut t, tr(l, "start"), s.started.format(df).to_string());
-    row(&mut t, tr(l, "end"), s.finished.format(df).to_string());
-    row(&mut t, tr(l, "duration"), format!("{} ({:.0} MB/s)", duration(s.duration_s), s.avg_mb_s));
-    row(
-        &mut t,
-        tr(l, "volume"),
-        format!("{}, {} {}, {} clips", hb(l, s.total_bytes), s.total_files, tr(l, "files"), s.clips.len()),
-    );
-    row(
-        &mut t,
-        tr(l, "result"),
-        fill(tr(l, "ok_err"), &[("ok", s.files_ok.to_string()), ("err", s.files_failed.to_string())]),
-    );
-    if !user.is_empty() || !host.is_empty() {
-        row(&mut t, tr(l, "machine"), format!("{user}@{host}"));
-    }
-    if !j.notes.trim().is_empty() {
-        row(&mut t, tr(l, "notes"), j.notes.trim().into());
-    }
-    let _ = writeln!(t, "{}", "-".repeat(72));
-    let _ = writeln!(
-        t,
-        "{:<7} {:<16}  {:>15}  {}",
-        tr(l, "status_col"),
-        j.algo.label().to_uppercase(),
-        tr(l, "bytes_col"),
-        tr(l, "file_col")
-    );
-    for f in &s.files {
-        let _ = writeln!(
-            t,
-            "{:<7} {:<16}  {:>15}  {}{}",
-            if f.ok { tr(l, "ok") } else { tr(l, "error") },
-            f.source_hash,
-            f.size,
-            f.rel,
-            f.error.as_ref().map(|e| format!("  <- {e}")).unwrap_or_default()
-        );
-        if !f.ok {
-            for (i, d) in f.dests.iter().enumerate() {
-                let _ = writeln!(t, "          dest {}: {} {}", i + 1, d.hash, if d.ok { "ok" } else { tr(l, "different") });
-            }
-        }
-    }
-    if !s.source_changes.is_empty() {
-        let _ = writeln!(t, "{}", "-".repeat(72));
-        let _ = writeln!(t, "{} ({})", tr(l, "src_changes"), s.source_changes.len());
-        for c in &s.source_changes {
-            let _ = writeln!(t, "  {c}");
-        }
-    }
-    let skipped = s.total_files.saturating_sub(s.files.len());
-    if skipped > 0 {
-        let _ = writeln!(t, "{}", fill(tr(l, "not_processed"), &[("n", skipped.to_string())]));
-    }
-    let _ = writeln!(t, "{}", "-".repeat(72));
-    let _ = writeln!(t, "{}", tr(l, "disclaimer_short"));
-    t
 }
 
 // ---------------------------------------------------------------- MHL
@@ -171,8 +61,9 @@ where
     d.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
-/// MHL 1.1 (format « hashlist » lu par Silverstack, ShotPut, Hedge, YoYotta, mhl-tool…).
-fn mhl(s: &Summary, mtimes: &[Option<filetime::FileTime>]) -> String {
+/// MHL 1.1 ("hashlist", read by Silverstack, ShotPut, Hedge, YoYotta, mhl-tool…).
+/// Paths are relative to the copy folder.
+fn mhl(s: &Summary) -> String {
     let (user, host) = user_host();
     let tag = s.job.algo.mhl_tag();
     let mut x = String::new();
@@ -182,22 +73,14 @@ fn mhl(s: &Summary, mtimes: &[Option<filetime::FileTime>]) -> String {
     let _ = writeln!(x, "    <name>{}</name>", xml_escape(&s.job.operator));
     let _ = writeln!(x, "    <username>{}</username>", xml_escape(&user));
     let _ = writeln!(x, "    <hostname>{}</hostname>", xml_escape(&host));
-    let _ = writeln!(x, "    <tool>{APP_NAME} {APP_VERSION} ({APP_AUTHOR})</tool>");
+    let _ = writeln!(x, "    <tool>{APP_NAME} {APP_VERSION} (based on Bandua by Domingo Olmo Martin)</tool>");
     let _ = writeln!(x, "    <startdate>{}</startdate>", iso(&s.started));
     let _ = writeln!(x, "    <finishdate>{}</finishdate>", iso(&s.finished));
     let _ = writeln!(x, "  </creatorinfo>");
-    for (i, f) in s.files.iter().enumerate().filter(|(_, f)| f.ok) {
-        let mdate = mtimes
-            .get(i)
-            .copied()
-            .flatten()
-            .and_then(|t| Local.timestamp_opt(t.unix_seconds(), 0).single())
-            .map(|d| iso(&d))
-            .unwrap_or_default();
+    for f in s.files.iter().filter(|f| f.ok) {
         let _ = writeln!(x, "  <hash>");
-        let _ = writeln!(x, "    <file>{}</file>", xml_escape(&f.rel));
+        let _ = writeln!(x, "    <file>{}</file>", xml_escape(&f.dest));
         let _ = writeln!(x, "    <size>{}</size>", f.size);
-        let _ = writeln!(x, "    <lastmodificationdate>{mdate}</lastmodificationdate>");
         let _ = writeln!(x, "    <{tag}>{}</{tag}>", f.source_hash);
         let _ = writeln!(x, "    <hashdate>{}</hashdate>", iso(&s.finished));
         let _ = writeln!(x, "  </hash>");
@@ -206,353 +89,325 @@ fn mhl(s: &Summary, mtimes: &[Option<filetime::FileTime>]) -> String {
     x
 }
 
-// ---------------------------------------------------------------- PDF
+// ---------------------------------------------------------------- HTML
 
-const INK: (f32, f32, f32) = (0.10, 0.11, 0.12);
-const MUTED: (f32, f32, f32) = (0.45, 0.47, 0.50);
-const RULE: (f32, f32, f32) = (0.86, 0.87, 0.88);
-const BAND: (f32, f32, f32) = (0.07, 0.075, 0.085);
-const ACCENT: (f32, f32, f32) = (0.91, 0.64, 0.24);
-const OK: (f32, f32, f32) = (0.13, 0.62, 0.40);
-const BAD: (f32, f32, f32) = (0.85, 0.24, 0.22);
-const WHITE: (f32, f32, f32) = (1.0, 1.0, 1.0);
-
-fn pdf_report(s: &Summary) -> Vec<u8> {
-    let mut p = Pdf::new();
-    let m = 40.0; // marge
-    let j = &s.job;
-    let l = j.lang.as_str();
-    let ok = s.success();
-    let up = |k: &str| tr(l, k).to_uppercase();
-
-    // En-tête
-    p.new_page();
-    p.rect(0.0, 0.0, W, 92.0, BAND);
-    p.rect(0.0, 92.0, W, 3.0, ACCENT);
-    p.text(m, 38.0, 9.0, Font::Bold, ACCENT, &format!("{} · {}", APP_NAME.to_uppercase(), tr(l, "report_title")));
-    p.text(m, 66.0, 18.0, Font::Bold, WHITE, &fit(&s.folder_name, 380.0, 18.0, Font::Bold));
-    let st = status_word(s);
-    let col = if ok { OK } else { BAD };
-    let bw = 104.0;
-    p.rect(W - m - bw, 46.0, bw, 26.0, col);
-    p.text(W - m - bw + (bw - st.chars().count() as f32 * 7.0) / 2.0, 63.5, 11.0, Font::Bold, WHITE, st);
-
-    // Bloc d'informations sur deux colonnes
-    let mut y = 124.0;
-    let df = date_fmt(l);
-    let left: Vec<(String, String)> = vec![
-        (up("project"), j.project.clone()),
-        (up("day"), j.day.clone()),
-        (up("camera"), format!("{} ({})", j.camera, s.brand)),
-        (up("card"), j.card.clone()),
-        (up("operator"), j.operator.clone()),
-    ];
-    let right: Vec<(String, String)> = vec![
-        (up("start"), s.started.format(df).to_string()),
-        (up("duration"), format!("{}  ·  {:.0} MB/s", duration(s.duration_s), s.avg_mb_s)),
-        (up("volume"), format!("{}  ·  {} {}", hb(l, s.total_bytes), s.total_files, tr(l, "files"))),
-        (up("clips"), format!("{}", s.clips.len())),
-        (
-            up("verification"),
-            format!(
-                "{}  ·  {}",
-                j.algo.label(),
-                fill(tr(l, "ok_err_short"), &[("ok", s.files_ok.to_string()), ("err", s.files_failed.to_string())])
-            ),
-        ),
-    ];
-    for (i, ((lk, lv), (rk, rv))) in left.iter().zip(right.iter()).enumerate() {
-        let yy = y + i as f32 * 17.0;
-        p.text(m, yy, 7.5, Font::Bold, MUTED, lk);
-        p.text(m + 95.0, yy, 9.5, Font::Regular, INK, &fit(if lv.is_empty() { "-" } else { lv }, 160.0, 9.5, Font::Regular));
-        p.text(310.0, yy, 7.5, Font::Bold, MUTED, rk);
-        p.text(385.0, yy, 9.5, Font::Regular, INK, &fit(rv, 170.0, 9.5, Font::Regular));
-    }
-    y += 5.0 * 17.0 + 6.0;
-    p.text(m, y, 7.5, Font::Bold, MUTED, &up("source"));
-    p.text(m + 95.0, y, 9.0, Font::Mono, INK, &fit(&j.source.display().to_string(), 420.0, 9.0, Font::Mono));
-    for (i, d) in s.dest_dirs.iter().enumerate() {
-        y += 15.0;
-        p.text(m, y, 7.5, Font::Bold, MUTED, &format!("{} {}", up("destination"), i + 1));
-        p.text(m + 95.0, y, 9.0, Font::Mono, INK, &fit(&d.display().to_string(), 420.0, 9.0, Font::Mono));
-    }
-    y += 15.0;
-    p.text(m, y, 7.5, Font::Bold, MUTED, &up("checks"));
-    for (i, line) in wrap(&checks_line(s), 88).iter().enumerate() {
-        if i > 0 {
-            y += 11.0;
-        }
-        p.text(m + 95.0, y, 8.5, Font::Regular, if s.uncached { INK } else { BAD }, line);
-    }
-    if !j.notes.trim().is_empty() {
-        y += 15.0;
-        p.text(m, y, 7.5, Font::Bold, MUTED, &up("notes"));
-        for line in wrap(j.notes.trim(), 88) {
-            p.text(m + 95.0, y, 9.0, Font::Regular, INK, &line);
-            y += 12.0;
-        }
-        y -= 12.0;
-    }
-
-    // Tableau des clips
-    y += 30.0;
-    let cols = [m, m + 26.0, m + 300.0, m + 352.0, m + 410.0, m + 470.0];
-    let header = |p: &mut Pdf, y: f32| {
-        p.text(cols[0], y, 7.5, Font::Bold, MUTED, "#");
-        p.text(cols[1], y, 7.5, Font::Bold, MUTED, tr(l, "clip_col"));
-        p.text(cols[2], y, 7.5, Font::Bold, MUTED, tr(l, "type_col"));
-        p.text(cols[3], y, 7.5, Font::Bold, MUTED, tr(l, "files_col"));
-        p.text(cols[4], y, 7.5, Font::Bold, MUTED, tr(l, "size_col"));
-        p.text(cols[5], y, 7.5, Font::Bold, MUTED, tr(l, "status_col"));
-        p.line(m, y + 6.0, W - m, y + 6.0, INK, 0.8);
-    };
-    header(&mut p, y);
-    y += 20.0;
-    let mut page = 1;
-    for (i, c) in s.clips.iter().enumerate() {
-        let row_h = if c.hash.is_some() { 24.0 } else { 17.0 };
-        if y + row_h > H - 60.0 {
-            footer(&mut p, page, s);
-            p.new_page();
-            page += 1;
-            y = 50.0;
-            header(&mut p, y);
-            y += 20.0;
-        }
-        p.text(cols[0], y, 8.5, Font::Regular, MUTED, &format!("{}", i + 1));
-        p.text(cols[1], y, 9.5, Font::Bold, INK, &fit(&c.name, 265.0, 9.5, Font::Bold));
-        if let Some(h) = &c.hash {
-            p.text(cols[1], y + 10.0, 7.0, Font::Mono, MUTED, h);
-        }
-        p.text(cols[2], y, 8.5, Font::Regular, INK, tr(l, if c.is_folder { "kind_folder" } else { "kind_file" }));
-        p.text(cols[3], y, 8.5, Font::Regular, INK, &format!("{}", c.file_count));
-        p.text(cols[4], y, 8.5, Font::Regular, INK, &hb(l, c.bytes));
-        p.text(cols[5], y, 8.5, Font::Bold, if c.ok { OK } else { BAD }, tr(l, if c.ok { "ok" } else { "error" }));
-        p.line(m, y + row_h - 11.0, W - m, y + row_h - 11.0, RULE, 0.5);
-        y += row_h;
-    }
-    if s.clips.is_empty() {
-        p.text(m, y, 9.0, Font::Regular, MUTED, tr(l, "no_clips"));
-    }
-    let bad: Vec<_> = s.files.iter().filter(|f| !f.ok).collect();
-    if !bad.is_empty() {
-        y += 16.0;
-        p.text(m, y, 9.0, Font::Bold, BAD, &format!("{} ({})", tr(l, "files_in_error"), bad.len()));
-        y += 14.0;
-        for f in bad {
-            if y > H - 70.0 {
-                footer(&mut p, page, s);
-                p.new_page();
-                page += 1;
-                y = 50.0;
-            }
-            p.text(m, y, 8.0, Font::Mono, INK, &fit(&f.rel, 330.0, 8.0, Font::Mono));
-            p.text(m + 340.0, y, 8.0, Font::Regular, BAD, &fit(f.error.as_deref().unwrap_or(""), 175.0, 8.0, Font::Regular));
-            y += 12.0;
-        }
-    }
-    if !s.source_changes.is_empty() {
-        y += 16.0;
-        if y > H - 90.0 {
-            footer(&mut p, page, s);
-            p.new_page();
-            page += 1;
-            y = 50.0;
-        }
-        p.text(m, y, 9.0, Font::Bold, BAD, &format!("{} ({})", tr(l, "src_changes"), s.source_changes.len()));
-        y += 14.0;
-        for c in &s.source_changes {
-            if y > H - 70.0 {
-                footer(&mut p, page, s);
-                p.new_page();
-                page += 1;
-                y = 50.0;
-            }
-            p.text(m, y, 8.0, Font::Regular, INK, &fit(c, W - 2.0 * m, 8.0, Font::Regular));
-            y += 12.0;
-        }
-    }
-    footer(&mut p, page, s);
-    p.render()
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-fn footer(p: &mut Pdf, page: usize, s: &Summary) {
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn clock(secs: f64) -> String {
+    let s = secs.round() as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+const CSS: &str = r#"
+:root{--desk:#f1f2f4;--panel:#fefefe;--inset:#f6f6f6;--line:#e6e6e8;--ink:#231f20;--muted:#6b6c71;--faint:#87888d;
+--accent:#f26612;--shade:#fef4eb;--ok:#257145;--ok-t:#e6f2ea;--bad:#b91c1c;--bad-t:#fbeaea;--hair:rgba(35,31,32,.08)}
+*{box-sizing:border-box}body{margin:0;background:var(--desk);color:var(--ink);
+font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1040px;margin:0 auto;padding:28px 20px 40px;display:flex;flex-direction:column;gap:14px}
+.panel{background:var(--panel);border-radius:14px;padding:16px 18px;box-shadow:0 .5px .5px rgba(0,0,0,.06),0 1px 3px rgba(0,0,0,.05)}
+header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px}
+.kicker{font-size:12px;color:var(--muted);font-weight:600}
+h1{margin:2px 0 0;font-size:24px;line-height:1.2;word-break:break-all}
+h2{margin:0 0 10px;font-size:15px}
+.badge{display:inline-flex;align-items:center;height:26px;padding:0 12px;border-radius:999px;font-weight:600;white-space:nowrap}
+.badge.ok{background:var(--ok-t);color:var(--ok)}.badge.bad{background:var(--bad-t);color:var(--bad)}.badge.warn{background:var(--shade);color:#8a5a00}
+.kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:0 28px}
+.kv div{display:flex;gap:12px;padding:7px 0;border-bottom:.5px solid var(--hair);min-width:0}
+.kv dt{color:var(--muted);flex:none;width:72px}.kv dd{margin:0;font-weight:500;overflow-wrap:anywhere}
+.num{font-variant-numeric:tabular-nums}.mono{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:12px}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:12px;color:var(--muted);font-weight:600;padding:6px 8px;border-bottom:.5px solid var(--line)}
+td{padding:7px 8px;border-bottom:.5px solid var(--hair);vertical-align:middle}
+td.r,th.r{text-align:right}
+.thumb{width:84px;aspect-ratio:3/2;border-radius:6px;object-fit:cover;display:block;background:var(--inset)}
+.st{display:inline-flex;height:20px;padding:0 8px;border-radius:999px;font-size:12px;font-weight:600;align-items:center;white-space:nowrap}
+.st.ok{background:var(--ok-t);color:var(--ok)}.st.bad{background:var(--bad-t);color:var(--bad)}.st.skip{background:var(--inset);color:var(--muted)}
+.problems li{color:var(--bad);margin:3px 0;overflow-wrap:anywhere}
+.list{columns:2;column-gap:28px;margin:0;padding:0;list-style:none}.list li{padding:3px 0;overflow-wrap:anywhere;break-inside:avoid}
+details summary{cursor:pointer;color:var(--muted);font-weight:600}
+footer{color:var(--faint);font-size:12px;text-align:center;padding-top:6px}
+@media print{body{background:#fff}.panel{box-shadow:none;border:.5px solid var(--line)}main{padding:0}}
+"#;
+
+fn html(s: &Summary, inv: &Inventory) -> String {
     let l = s.job.lang.as_str();
-    p.line(40.0, H - 46.0, W - 40.0, H - 46.0, RULE, 0.5);
-    p.text(40.0, H - 34.0, 7.5, Font::Bold, MUTED, &format!(
-        "{APP_NAME} {APP_VERSION}  ·  by {APP_AUTHOR}  ·  {}  ·  {}",
-        s.finished.format("%d/%m/%Y %H:%M"),
-        tr(l, "footer")
-    ));
-    p.text(40.0, H - 22.0, 6.8, Font::Regular, MUTED, tr(l, "disclaimer_short"));
-    p.text(W - 75.0, H - 34.0, 7.5, Font::Regular, MUTED, &format!("{} {page}", tr(l, "page")));
-}
-
-fn wrap(s: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![];
-    let mut cur = String::new();
-    for w in s.split_whitespace() {
-        if cur.chars().count() + w.chars().count() + 1 > width && !cur.is_empty() {
-            lines.push(std::mem::take(&mut cur));
-        }
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(w);
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    lines
-}
-
-// ---------------------------------------------------------------- RE-VÉRIFICATION
-
-/// Écrit `<mhl>_reverification_<date>.pdf` et `.txt` à côté du MHL.
-pub fn write_reverify(r: &ReverifyReport, lang: &str) -> Result<Vec<PathBuf>, String> {
-    let stem = r.mhl.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "bandua".into());
-    let word = if lang == "es" { "reverificacion" } else { "reverification" };
-    let base = format!("{stem}_{word}_{}", r.finished.format("%Y-%m-%d_%H%M%S"));
-    let mut out = vec![];
-    for (name, data) in [
-        (format!("{base}.pdf"), reverify_pdf(r, lang)),
-        (format!("{base}.txt"), reverify_log(r, lang).into_bytes()),
-    ] {
-        let p = r.folder.join(name);
-        fs::write(&p, data).map_err(|e| format!("{} : {e}", p.display()))?;
-        out.push(p);
-    }
-    Ok(out)
-}
-
-fn rv_status(r: &ReverifyReport, l: &str) -> &'static str {
-    tr(l, if r.cancelled { "cancelled" } else if r.ok { "rv_intact" } else { "errors" })
-}
-
-fn rv_rows(r: &ReverifyReport, l: &str) -> Vec<(String, String)> {
     let df = date_fmt(l);
-    vec![
-        (tr(l, "folder").into(), r.folder.display().to_string()),
-        ("MHL".into(), r.mhl.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-        (tr(l, "algorithm").into(), r.algo.clone()),
-        (tr(l, "start").into(), r.started.format(df).to_string()),
-        (
-            tr(l, "duration").into(),
-            format!("{} ({:.0} MB/s)", duration(r.duration_s), r.total_bytes as f64 / 1e6 / r.duration_s),
-        ),
-        (tr(l, "volume").into(), format!("{}, {} {}", hb(l, r.total_bytes), r.total_files, tr(l, "files"))),
-        (
-            tr(l, "result").into(),
-            fill(tr(l, "rv_result"), &[("ok", r.files_ok.to_string()), ("m", r.missing.to_string()), ("d", r.mismatched.to_string())]),
-        ),
-        (tr(l, "checks").into(), tr(l, if r.uncached { "chk_rv_uncached" } else { "chk_rv_cached" }).into()),
-    ]
-}
-
-fn reverify_log(r: &ReverifyReport, l: &str) -> String {
-    let (user, host) = user_host();
-    let mut t = String::new();
-    let _ = writeln!(t, "{APP_NAME} {APP_VERSION} - {} - by {APP_AUTHOR}", tr(l, "rv_title").to_lowercase());
-    let _ = writeln!(t, "{}", "=".repeat(72));
-    let _ = writeln!(t, "{:<18}: {}", tr(l, "status"), rv_status(r, l));
-    for (k, v) in rv_rows(r, l) {
-        let _ = writeln!(t, "{k:<18}: {v}");
-    }
-    if !user.is_empty() || !host.is_empty() {
-        let _ = writeln!(t, "{:<18}: {user}@{host}", tr(l, "machine"));
-    }
-    let _ = writeln!(t, "{}", "-".repeat(72));
-    let _ = writeln!(t, "{:<7} {:<16}  {:>15}  {}", tr(l, "status_col"), "HASH", tr(l, "bytes_col"), tr(l, "file_col"));
-    for f in &r.files {
-        let _ = writeln!(
-            t,
-            "{:<7} {:<16}  {:>15}  {}{}",
-            if f.ok { tr(l, "ok") } else { tr(l, "error") },
-            f.source_hash,
-            f.size,
-            f.rel,
-            f.error.as_ref().map(|e| format!("  <- {e}")).unwrap_or_default()
-        );
-    }
-    let skipped = r.total_files.saturating_sub(r.files.len());
-    if skipped > 0 {
-        let _ = writeln!(t, "{}", fill(tr(l, "not_processed"), &[("n", skipped.to_string())]));
-    }
-    if !r.extra.is_empty() {
-        let _ = writeln!(t, "{}", "-".repeat(72));
-        let _ = writeln!(t, "{} ({})", tr(l, "rv_extra_title"), r.extra.len());
-        for x in &r.extra {
-            let _ = writeln!(t, "  {x}");
-        }
-    }
-    let _ = writeln!(t, "{}", "-".repeat(72));
-    let _ = writeln!(t, "{}", tr(l, "disclaimer_short"));
-    t
-}
-
-fn reverify_pdf(r: &ReverifyReport, l: &str) -> Vec<u8> {
-    let mut p = Pdf::new();
-    let m = 40.0;
-    p.new_page();
-    p.rect(0.0, 0.0, W, 92.0, BAND);
-    p.rect(0.0, 92.0, W, 3.0, ACCENT);
-    p.text(m, 38.0, 9.0, Font::Bold, ACCENT, &format!("{} · {}", APP_NAME.to_uppercase(), tr(l, "rv_title")));
-    let name = r.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    p.text(m, 66.0, 18.0, Font::Bold, WHITE, &fit(&name, 380.0, 18.0, Font::Bold));
-    let st = rv_status(r, l);
-    let bw = 104.0;
-    p.rect(W - m - bw, 46.0, bw, 26.0, if r.ok { OK } else { BAD });
-    p.text(W - m - bw + (bw - st.chars().count() as f32 * 7.0) / 2.0, 63.5, 11.0, Font::Bold, WHITE, st);
-
-    let mut y = 124.0;
-    let mut page = 1;
-    for (k, v) in rv_rows(r, l) {
-        p.text(m, y, 7.5, Font::Bold, MUTED, &k.to_uppercase());
-        let mono = k == tr(l, "folder") || k == "MHL";
-        let font = if mono { Font::Mono } else { Font::Regular };
-        p.text(m + 95.0, y, 9.0, font, INK, &fit(&v, 405.0, 9.0, font));
-        y += 16.0;
-    }
-
-    // Fichiers en défaut, sinon la liste complète tient en quelques pages
-    let bad: Vec<_> = r.files.iter().filter(|f| !f.ok).collect();
-    y += 16.0;
-    let title = if bad.is_empty() { tr(l, "rv_all_ok").to_string() } else { format!("{} ({})", tr(l, "files_in_error"), bad.len()) };
-    p.text(m, y, 9.0, Font::Bold, if bad.is_empty() { OK } else { BAD }, &title);
-    y += 16.0;
-    let line = |p: &mut Pdf, y: &mut f32, page: &mut usize, left: &str, right: &str, col: (f32, f32, f32)| {
-        if *y > H - 70.0 {
-            rv_footer(p, *page, r, l);
-            p.new_page();
-            *page += 1;
-            *y = 50.0;
-        }
-        p.text(m, *y, 8.0, Font::Mono, INK, &fit(left, 330.0, 8.0, Font::Mono));
-        p.text(m + 340.0, *y, 8.0, Font::Regular, col, &fit(right, 175.0, 8.0, Font::Regular));
-        *y += 12.0;
+    let mut h = String::new();
+    let (badge_cls, badge) = if s.cancelled {
+        ("warn", tr(l, "st_cancelled"))
+    } else if s.success() {
+        ("ok", tr(l, "st_verified"))
+    } else {
+        ("bad", tr(l, "st_errors"))
     };
-    for f in &bad {
-        let why = tr(l, if f.dests.is_empty() { "rv_missing" } else { "rv_damaged" });
-        line(&mut p, &mut y, &mut page, &f.rel, why, BAD);
+    let _ = write!(
+        h,
+        "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>{} {}</title><style>{CSS}</style></head><body><main>",
+        if l == "en" { "en" } else { "zh-CN" },
+        esc(tr(l, "report_title")),
+        esc(&s.folder_name)
+    );
+    let _ = write!(
+        h,
+        "<header><div><div class=\"kicker\">{APP_NAME}　{}</div><h1>{}</h1></div><span class=\"badge {badge_cls}\">{}</span></header>",
+        esc(tr(l, "report_title")),
+        esc(&s.folder_name),
+        esc(badge)
+    );
+
+    // Key facts
+    let videos = s.items.iter().filter(|i| i.kind == ItemKind::Video && i.copied).count();
+    let photos = s.items.iter().filter(|i| i.kind == ItemKind::Photo && i.copied).count();
+    let others = s.files.iter().filter(|f| f.item.is_none()).count();
+    let skipped = s.items.iter().filter(|i| i.skipped).count();
+    let mut content = vec![];
+    if videos > 0 {
+        content.push(fill(tr(l, "n_videos"), &[("n", videos.to_string())]));
     }
-    if !r.extra.is_empty() {
-        y += 10.0;
-        p.text(m, y, 9.0, Font::Bold, MUTED, &format!("{} ({})", tr(l, "rv_extra_title"), r.extra.len()));
-        y += 14.0;
-        for x in &r.extra {
-            line(&mut p, &mut y, &mut page, x, tr(l, "rv_not_verified"), MUTED);
+    if photos > 0 {
+        content.push(fill(tr(l, "n_photos"), &[("n", photos.to_string())]));
+    }
+    if others > 0 {
+        content.push(fill(tr(l, "n_other"), &[("n", others.to_string())]));
+    }
+    if skipped > 0 {
+        content.push(fill(tr(l, "n_skipped"), &[("n", skipped.to_string())]));
+    }
+    let camera = [Some(s.brand.clone()).filter(|b| !b.is_empty()), s.card_model.clone()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut level = match s.level {
+        history::Level::Full => tr(l, "level_full").to_string(),
+        history::Level::Fast => tr(l, "level_fast").to_string(),
+    };
+    if s.job.source_reread {
+        level = format!("{level}，{}", tr(l, "reread_yes"));
+    }
+    let mut rows: Vec<(&str, String)> = vec![
+        (tr(l, "card"), s.card_label.clone()),
+        (tr(l, "camera"), camera),
+        (tr(l, "format"), s.card_format.clone().unwrap_or_default()),
+        (tr(l, "project"), s.job.project.clone()),
+        (tr(l, "content"), content.join("　")),
+        (tr(l, "copied"), hb(l, s.files.iter().filter(|f| f.ok).map(|f| f.size).sum())),
+        (tr(l, "start"), s.started.format(df).to_string()),
+        (tr(l, "end"), s.finished.format(df).to_string()),
+        (tr(l, "duration"), duration(s.duration_s)),
+        (tr(l, "speed"), format!("{:.0} MB/s", s.avg_mb_s)),
+        (tr(l, "verify"), level),
+        (tr(l, "algorithm"), s.job.algo.label().into()),
+        (tr(l, "source"), s.job.source.display().to_string()),
+    ];
+    for d in &s.dest_dirs {
+        rows.push((tr(l, "destination"), d.display().to_string()));
+    }
+    if s.session > 1 {
+        rows.push((tr(l, "session"), fill(tr(l, "session_n"), &[("n", s.session.to_string())])));
+    }
+    h.push_str("<section class=\"panel\"><dl class=\"kv\">");
+    for (k, v) in rows.iter().filter(|(_, v)| !v.is_empty()) {
+        let _ = write!(h, "<div><dt>{}</dt><dd class=\"num\">{}</dd></div>", esc(k), esc(v));
+    }
+    h.push_str("</dl></section>");
+
+    // Problems first: they are what matters when there are any
+    let mut problems: Vec<String> = vec![];
+    for m in &s.missing {
+        problems.push(fill(tr(l, "msg_missing_clip"), &[("p", m.clone())]));
+    }
+    for f in s.files.iter().filter(|f| !f.ok) {
+        problems.push(format!("{}：{}", f.rel, f.error.clone().unwrap_or_default()));
+    }
+    problems.extend(s.source_changes.iter().cloned());
+    if !problems.is_empty() {
+        let _ = write!(h, "<section class=\"panel\"><h2>{}</h2><ul class=\"problems\">", esc(tr(l, "problems")));
+        for p in &problems {
+            let _ = write!(h, "<li>{}</li>", esc(p));
         }
+        h.push_str("</ul></section>");
     }
-    rv_footer(&mut p, page, r, l);
-    p.render()
+
+    // Clips and photos, with the camera's own thumbnails
+    let mut budget = THUMB_BUDGET;
+    for kind in [ItemKind::Video, ItemKind::Photo] {
+        let list: Vec<_> = s.items.iter().filter(|i| i.kind == kind).collect();
+        if list.is_empty() {
+            continue;
+        }
+        let title = if kind == ItemKind::Video { tr(l, "videos") } else { tr(l, "photos") };
+        let _ = write!(
+            h,
+            "<section class=\"panel\"><h2>{} <span class=\"num\">{}</span></h2><table><thead><tr><th></th><th>{}</th>{}<th class=\"r\">{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+            esc(title),
+            list.len(),
+            esc(tr(l, "col_name")),
+            if kind == ItemKind::Video { format!("<th>{}</th>", esc(tr(l, "col_dur"))) } else { String::new() },
+            esc(tr(l, "col_size")),
+            esc(tr(l, "col_status")),
+            esc(tr(l, "col_path")),
+            esc(tr(l, "col_hash")),
+        );
+        for it in list {
+            let img = it
+                .thumb
+                .as_ref()
+                .and_then(|t| fs::read(s.job.source.join(t)).ok())
+                .filter(|data| data.len() <= budget && data.starts_with(&[0xff, 0xd8]))
+                .map(|data| {
+                    budget -= data.len();
+                    format!("<img class=\"thumb\" src=\"data:image/jpeg;base64,{}\" alt=\"\">", base64(&data))
+                })
+                .unwrap_or_else(|| "<div class=\"thumb\"></div>".into());
+            let (cls, st) = if it.skipped {
+                ("skip", tr(l, "skipped"))
+            } else if it.ok {
+                ("ok", tr(l, "ok"))
+            } else {
+                ("bad", tr(l, "error"))
+            };
+            let meta = [it.ext.as_str(), it.res.as_str(), it.fps.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" ");
+            let _ = write!(
+                h,
+                "<tr><td>{img}</td><td><b>{}</b><br><span class=\"mono\" style=\"color:var(--muted)\">{}</span></td>{}<td class=\"r num\">{}</td><td><span class=\"st {cls}\">{}</span></td><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>",
+                esc(&it.name),
+                esc(&meta),
+                if kind == ItemKind::Video { format!("<td class=\"num\">{}</td>", it.duration_s.map(clock).unwrap_or_default()) } else { String::new() },
+                esc(&hb(l, it.bytes)),
+                esc(st),
+                esc(it.dest.as_deref().unwrap_or("")),
+                esc(it.hash.as_deref().unwrap_or("")),
+            );
+        }
+        h.push_str("</tbody></table></section>");
+    }
+
+    // Other files copied as they are
+    let other: Vec<_> = s.files.iter().filter(|f| f.item.is_none()).collect();
+    if !other.is_empty() {
+        let _ = write!(h, "<section class=\"panel\"><h2>{} <span class=\"num\">{}</span></h2><ul class=\"list mono\">", esc(tr(l, "others")), other.len());
+        for f in other {
+            let _ = write!(h, "<li>{}　{}</li>", esc(&f.dest), esc(&hb(l, f.size)));
+        }
+        h.push_str("</ul></section>");
+    }
+
+    // Camera bookkeeping left on the card (flat layout)
+    let system: Vec<_> = inv.files.iter().filter(|f| matches!(f.kind, FileKind::System | FileKind::Thumb)).collect();
+    if !system.is_empty() && s.job.layout == crate::Layout::Flat {
+        let _ = write!(
+            h,
+            "<section class=\"panel\"><details><summary>{} <span class=\"num\">{}</span>　{}</summary><ul class=\"list mono\">",
+            esc(tr(l, "not_copied")),
+            system.len(),
+            esc(tr(l, "not_copied_note"))
+        );
+        for f in system {
+            let _ = write!(h, "<li>{}</li>", esc(&f.rel));
+        }
+        h.push_str("</ul></details></section>");
+    }
+
+    let _ = write!(
+        h,
+        "<footer>{APP_NAME} {APP_VERSION}　{}　{}</footer></main></body></html>",
+        esc(tr(l, "based_on")),
+        esc(&s.finished.format(df).to_string())
+    );
+    h
 }
 
-fn rv_footer(p: &mut Pdf, page: usize, r: &ReverifyReport, l: &str) {
-    p.line(40.0, H - 46.0, W - 40.0, H - 46.0, RULE, 0.5);
-    p.text(40.0, H - 34.0, 7.5, Font::Bold, MUTED, &format!(
-        "{APP_NAME} {APP_VERSION}  ·  by {APP_AUTHOR}  ·  {}",
-        r.finished.format("%d/%m/%Y %H:%M")
-    ));
-    p.text(40.0, H - 22.0, 6.8, Font::Regular, MUTED, tr(l, "disclaimer_short"));
-    p.text(W - 75.0, H - 34.0, 7.5, Font::Regular, MUTED, &format!("{} {page}", tr(l, "page")));
+// ---------------------------------------------------------------- re-verification report
+
+/// Writes `<folder>_补校验_<date>.html` into the verified folder.
+pub fn write_reverify(r: &ReverifyReport, lang: &str) -> Result<Vec<PathBuf>, String> {
+    let l = lang;
+    let df = date_fmt(l);
+    let base = r.folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "kaola".into());
+    let name = format!("{base}_{}_{}.html", tr(l, "reverify_suffix"), r.started.format("%Y%m%d-%H%M%S"));
+    let (cls, badge) = if r.cancelled {
+        ("warn", tr(l, "st_cancelled"))
+    } else if r.ok {
+        ("ok", tr(l, "st_verified"))
+    } else {
+        ("bad", tr(l, "st_errors"))
+    };
+    let mut h = String::new();
+    let _ = write!(
+        h,
+        "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{}</title><style>{CSS}</style></head><body><main>\
+<header><div><div class=\"kicker\">{APP_NAME}　{}</div><h1>{}</h1></div><span class=\"badge {cls}\">{}</span></header>",
+        if l == "en" { "en" } else { "zh-CN" },
+        esc(tr(l, "rv_title")),
+        esc(tr(l, "rv_title")),
+        esc(&base),
+        esc(badge)
+    );
+    let rows = [
+        (tr(l, "folder"), r.folder.display().to_string()),
+        (tr(l, "rv_checked"), format!("{} / {}", r.checked, r.total_files)),
+        (tr(l, "ok"), r.files_ok.to_string()),
+        (tr(l, "rv_missing"), r.missing.to_string()),
+        (tr(l, "rv_damaged"), r.mismatched.to_string()),
+        (tr(l, "copied"), hb(l, r.total_bytes)),
+        (tr(l, "start"), r.started.format(df).to_string()),
+        (tr(l, "duration"), duration(r.duration_s)),
+    ];
+    h.push_str("<section class=\"panel\"><dl class=\"kv\">");
+    for (k, v) in rows {
+        let _ = write!(h, "<div><dt>{}</dt><dd class=\"num\">{}</dd></div>", esc(k), esc(&v));
+    }
+    h.push_str("</dl></section>");
+    if !r.errors.is_empty() {
+        let _ = write!(h, "<section class=\"panel\"><h2>{}</h2><ul class=\"problems\">", esc(tr(l, "problems")));
+        for e in &r.errors {
+            let _ = write!(h, "<li>{}</li>", esc(e));
+        }
+        h.push_str("</ul></section>");
+    }
+    if !r.extra.is_empty() {
+        let _ = write!(h, "<section class=\"panel\"><h2>{}</h2><ul class=\"list mono\">", esc(tr(l, "rv_extra")));
+        for x in &r.extra {
+            let _ = write!(h, "<li>{}</li>", esc(x));
+        }
+        h.push_str("</ul></section>");
+    }
+    let _ = write!(h, "<footer>{APP_NAME} {APP_VERSION}　{}</footer></main></body></html>", esc(tr(l, "based_on")));
+    let p = r.folder.join(name);
+    fs::write(&p, h).map_err(|e| format!("{} : {e}", p.display()))?;
+    Ok(vec![p])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_reference() {
+        assert_eq!(super::base64(b""), "");
+        assert_eq!(super::base64(b"f"), "Zg==");
+        assert_eq!(super::base64(b"fo"), "Zm8=");
+        assert_eq!(super::base64(b"foo"), "Zm9v");
+        assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
+    }
 }

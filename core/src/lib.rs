@@ -1,31 +1,54 @@
-//! bandua-core : copie d'une carte vers N destinations en une seule lecture,
-//! hash à la volée, relecture de chaque copie pour vérification,
-//! puis log texte, MHL, JSON et rapport PDF dans chaque destination.
+//! kaola-core: copies a camera card to one or more folders.
+//!
+//! One read of the card feeds every destination, with the checksum computed on the fly. Each
+//! file is written under a temporary name and only renamed once it passed its checks, so a copy
+//! that looks finished is never a partial file. Checks come in two levels:
+//! - Fast: the written size is checked after flushing to disk, and the card is watched for changes.
+//! - Full: every copy is also read back from disk, bypassing the system cache, and its checksum
+//!   compared with the card's.
+//!
+//! After the copy the folder gets an MHL checksum list, an HTML report and a hidden record
+//! (`.kaola.json`) used to spot clips that were already copied.
+//!
+//! Based on Bandua by Domingo Olmo Martin (MIT).
 
+pub mod card;
 pub mod clips;
 pub mod hash;
+pub mod history;
 pub mod i18n;
-pub mod pdf;
+pub mod plan;
 pub mod rawio;
 mod report;
 
-pub use clips::{Brand, Clip};
 pub use hash::Algo;
-use i18n::{fill, tr};
+pub use history::{Duplicates, Level};
+pub use plan::{Filter, Inventory, Item, ItemKind, Layout};
 
 use chrono::{DateTime, Local};
+use i18n::{fill, tr};
+use plan::{CardFile, FileKind, Planned, Selection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use walkdir::WalkDir;
 
-pub const APP_NAME: &str = "Bandua";
-pub const APP_AUTHOR: &str = "Domingo Olmo Martin";
+pub const APP_NAME: &str = "考拉考卡";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUF: usize = 8 * 1024 * 1024;
+const PART_SUFFIX: &str = ".kaola-part";
+const BAD_SUFFIX: &str = ".校验失败";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Verify {
+    #[default]
+    Fast,
+    Full,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
@@ -34,81 +57,130 @@ pub struct Job {
     #[serde(default)]
     pub project: String,
     #[serde(default)]
-    pub day: String,
-    #[serde(default)]
-    pub camera: String,
-    #[serde(default)]
-    pub card: String,
-    #[serde(default)]
     pub operator: String,
     #[serde(default)]
     pub notes: String,
+    #[serde(default = "default_algo")]
     pub algo: Algo,
-    /// Langue des rapports : fr, en, es
+    /// Report language: "zh" (default) or "en"
     #[serde(default = "default_lang")]
     pub lang: String,
-    /// Relire la carte une seconde fois pour repérer un lecteur ou un câble défaillant
-    #[serde(default = "default_true")]
+    /// Read the card a second time to catch a failing reader or cable
+    #[serde(default)]
     pub source_reread: bool,
+    #[serde(default)]
+    pub verify: Verify,
+    #[serde(default)]
+    pub layout: Layout,
+    #[serde(default)]
+    pub filter: Filter,
+    /// Videos and photos in two subfolders when the copy has both
+    #[serde(default = "default_true")]
+    pub split: bool,
+    /// Item ids already copied earlier, left out
+    #[serde(default)]
+    pub skip_items: Vec<String>,
+    /// Card-relative paths of "other" files already copied earlier, left out
+    #[serde(default)]
+    pub skip_files: Vec<String>,
+    /// Only these item ids (retrying failed clips)
+    #[serde(default)]
+    pub only_items: Option<Vec<String>>,
+    /// Add to this existing copy folder (name inside each destination) instead of creating one
+    #[serde(default)]
+    pub append_to: Option<String>,
 }
 
+fn default_algo() -> Algo {
+    Algo::Xxh64
+}
 fn default_lang() -> String {
-    "fr".into()
+    "zh".into()
 }
-
 fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct FileEntry {
-    pub rel: String,
-    pub size: u64,
-    #[serde(skip)]
-    pub abs: PathBuf,
-    #[serde(skip)]
-    pub mtime: Option<filetime::FileTime>,
-}
+impl Job {
+    /// A job with default options, for tools and tests.
+    pub fn new(source: impl Into<PathBuf>, destinations: Vec<PathBuf>) -> Self {
+        Job {
+            source: source.into(),
+            destinations,
+            project: String::new(),
+            operator: String::new(),
+            notes: String::new(),
+            algo: Algo::Xxh64,
+            lang: default_lang(),
+            source_reread: false,
+            verify: Verify::Fast,
+            layout: Layout::Flat,
+            filter: Filter::All,
+            split: true,
+            skip_items: vec![],
+            skip_files: vec![],
+            only_items: None,
+            append_to: None,
+        }
+    }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ScanInfo {
-    pub source: PathBuf,
-    pub card_label: String,
-    pub total_files: usize,
-    pub total_bytes: u64,
-    pub brand: Brand,
-    pub brand_label: String,
-    pub clips: Vec<Clip>,
+    fn selection(&self) -> Selection {
+        let lg = self.lang.as_str();
+        Selection {
+            layout: self.layout,
+            filter: self.filter,
+            split: self.split,
+            skip_items: self.skip_items.iter().cloned().collect(),
+            skip_files: self.skip_files.iter().cloned().collect(),
+            only_items: self.only_items.as_ref().map(|v| v.iter().cloned().collect()),
+            names: (tr(lg, "dir_video").into(), tr(lg, "dir_photo").into(), tr(lg, "dir_other").into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DestCheck {
+    /// Checksum read back from the copy (empty in fast mode)
     pub hash: String,
     pub ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FileResult {
+    /// Card-relative path
     pub rel: String,
+    /// Path inside the copy folder
+    pub dest: String,
     pub size: u64,
     pub source_hash: String,
     pub dests: Vec<DestCheck>,
     pub ok: bool,
     pub error: Option<String>,
-    /// Les copies ont été relues sur le disque, sans passer par le cache du système
+    /// The copies were read back from disk without the system cache (full mode)
     pub uncached: bool,
+    /// Index into `Inventory::items`
+    pub item: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ClipStatus {
+pub struct ItemStatus {
+    pub id: String,
     pub name: String,
-    pub rel_path: String,
-    pub is_folder: bool,
-    pub brand: String,
-    pub file_count: usize,
+    pub kind: ItemKind,
+    pub ext: String,
     pub bytes: u64,
+    pub duration_s: Option<f64>,
+    pub res: String,
+    pub fps: String,
+    /// Card-relative thumbnail path
+    pub thumb: Option<String>,
+    /// Copied this time
+    pub copied: bool,
+    /// Already copied earlier, left out
+    pub skipped: bool,
     pub ok: bool,
-    /// Hash du fichier si le clip est un fichier unique
+    /// Main file: path in the copy and checksum
+    pub dest: Option<String>,
     pub hash: Option<String>,
 }
 
@@ -120,22 +192,29 @@ pub struct Summary {
     pub started: DateTime<Local>,
     pub finished: DateTime<Local>,
     pub duration_s: f64,
+    pub card_label: String,
+    pub card_model: Option<String>,
+    pub card_format: Option<String>,
+    pub brand: String,
+    /// Files planned for this copy
     pub total_files: usize,
     pub total_bytes: u64,
     pub files_ok: usize,
     pub files_failed: usize,
     pub cancelled: bool,
     pub avg_mb_s: f64,
-    pub brand: String,
-    pub clips: Vec<ClipStatus>,
+    pub items: Vec<ItemStatus>,
     pub files: Vec<FileResult>,
     pub reports: Vec<PathBuf>,
-    /// Toutes les relectures ont contourné le cache du système
+    /// Full mode: every read-back bypassed the system cache
     pub uncached: bool,
-    /// Changements constatés sur la source pendant le déchargement
-    /// (fichiers apparus, disparus ou modifiés après leur copie)
+    /// Changes seen on the card during the copy
     pub source_changes: Vec<String>,
-    /// Résultat global, repris tel quel par l'interface
+    /// Clips listed by the camera that were not copied (missing on the card)
+    pub missing: Vec<String>,
+    /// 1 for the first copy into the folder, 2 when adding to it…
+    pub session: u32,
+    pub level: Level,
     pub ok: bool,
 }
 
@@ -145,6 +224,7 @@ impl Summary {
             && self.files_failed == 0
             && self.files_ok == self.total_files
             && self.source_changes.is_empty()
+            && self.missing.is_empty()
     }
 }
 
@@ -152,47 +232,12 @@ impl Summary {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Started { total_files: usize, total_bytes: u64, work_bytes: u64, folder_name: String },
-    File { index: usize, rel: String, size: u64 },
+    File { index: usize, rel: String, size: u64, item: Option<String> },
     Progress { done: u64, total: u64, phase: Phase, file_index: usize },
     FileResult { index: usize, result: FileResult },
     Log { level: String, message: String },
     Finished { summary: Box<Summary> },
-    /// Re-vérification : contenu du MHL, regroupé en clips, envoyé avant `Started`
-    Reverify { info: ScanInfo },
-    /// Re-vérification terminée
     ReverifyFinished { report: ReverifyReport },
-}
-
-/// Résultat d'une re-vérification à partir d'un MHL.
-#[derive(Debug, Clone, Serialize)]
-pub struct ReverifyReport {
-    pub folder: PathBuf,
-    pub checked: usize,
-    pub total_files: usize,
-    pub files_ok: usize,
-    /// Fichiers listés dans le MHL mais introuvables
-    pub missing: usize,
-    /// Fichiers dont le hash (ou la taille) ne correspond plus
-    pub mismatched: usize,
-    /// Messages d'erreur, un par fichier en défaut
-    pub errors: Vec<String>,
-    /// Fichiers présents dans le dossier mais absents du MHL (non vérifiés)
-    pub extra: Vec<String>,
-    pub cancelled: bool,
-    pub ok: bool,
-    pub mhl: PathBuf,
-    pub algo: String,
-    pub started: DateTime<Local>,
-    pub finished: DateTime<Local>,
-    pub duration_s: f64,
-    pub total_bytes: u64,
-    /// Toutes les relectures ont contourné le cache du système
-    pub uncached: bool,
-    /// Rapport PDF et log écrits dans le dossier vérifié
-    pub reports: Vec<PathBuf>,
-    /// Résultat fichier par fichier (pour les rapports, pas envoyé à l'interface)
-    #[serde(skip)]
-    pub files: Vec<FileResult>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -200,70 +245,23 @@ pub struct ReverifyReport {
 pub enum Phase {
     Copy,
     Verify,
-    /// Seconde lecture de la carte
+    /// Second read of the card
     Source,
 }
 
-/// Fichiers système à ne jamais copier.
-fn is_junk(name: &str) -> bool {
-    matches!(
-        name,
-        ".DS_Store" | ".Spotlight-V100" | ".Trashes" | ".fseventsd" | ".TemporaryItems"
-            | "System Volume Information" | "$RECYCLE.BIN" | "Thumbs.db" | "desktop.ini"
-    ) || name.starts_with("._")
+/// Lists and recognises a card (for the interface, before copying).
+pub fn scan(source: &Path) -> Result<Inventory, String> {
+    plan::inventory(source)
 }
 
-pub fn scan(source: &Path) -> Result<(Vec<FileEntry>, ScanInfo), String> {
-    if !source.is_dir() {
-        return Err(format!("Source introuvable : {}", source.display()));
-    }
-    let mut files = vec![];
-    let walker = WalkDir::new(source)
-        .follow_links(false)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !is_junk(&e.file_name().to_string_lossy()));
-    for entry in walker {
-        let entry = entry.map_err(|e| format!("Lecture impossible : {e}"))?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let md = entry.metadata().map_err(|e| e.to_string())?;
-        let rel = entry
-            .path()
-            .strip_prefix(source)
-            .unwrap()
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
-        files.push(FileEntry {
-            rel,
-            size: md.len(),
-            abs: entry.path().to_path_buf(),
-            mtime: Some(filetime::FileTime::from_last_modification_time(&md)),
-        });
-    }
-    let pairs: Vec<(String, u64)> = files.iter().map(|f| (f.rel.clone(), f.size)).collect();
-    let clips = clips::group_clips(&pairs);
-    let brand = clips::dominant_brand(&clips);
-    let card_label = source
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| source.display().to_string());
-    let info = ScanInfo {
-        source: source.to_path_buf(),
-        card_label,
-        total_files: files.len(),
-        total_bytes: files.iter().map(|f| f.size).sum(),
-        brand,
-        brand_label: brand.label().to_string(),
-        clips,
-    };
-    Ok((files, info))
+/// Earlier copies of this card in `dest_root`, for the items the job would copy.
+pub fn check_duplicates(job: &Job, inv: &Inventory, dest_root: &Path) -> Option<Duplicates> {
+    let sel = job.selection();
+    let ids: Vec<String> = (0..inv.items.len()).filter(|&i| plan::item_selected(inv, &sel, i)).map(|i| inv.items[i].id.clone()).collect();
+    history::find_duplicates(dest_root, inv, &ids)
 }
 
-/// Espace libre sur le volume qui contient `path`.
+/// Free space on the volume holding `path`.
 pub fn free_space(path: &Path) -> Option<u64> {
     fs2::available_space(path).ok()
 }
@@ -277,10 +275,10 @@ fn sanitize(s: &str) -> String {
         .to_string()
 }
 
-/// Nom du dossier daté : 2026-11-06_1633_PROJET_J03_CAMA_A001
-pub fn folder_name(job: &Job, at: DateTime<Local>) -> String {
-    let mut parts = vec![at.format("%Y-%m-%d_%H%M").to_string()];
-    for p in [&job.project, &job.day, &job.camera, &job.card] {
+/// Copy folder name: 2026-11-22_项目名_A001C2UL
+pub fn folder_name(project: &str, card_label: &str, at: DateTime<Local>) -> String {
+    let mut parts = vec![at.format("%Y-%m-%d").to_string()];
+    for p in [project, card_label] {
         let s = sanitize(p);
         if !s.is_empty() {
             parts.push(s);
@@ -313,20 +311,20 @@ impl Throttle {
     }
 }
 
-/// Lance le déchargement complet. Bloquant : à appeler depuis un thread dédié.
+/// Runs the whole copy. Blocking: call from a dedicated thread.
 pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Result<Summary, String> {
-    if job.destinations.is_empty() {
-        return Err(tr(&job.lang, "err_no_dest").into());
-    }
     let lg = job.lang.as_str();
+    if job.destinations.is_empty() {
+        return Err(tr(lg, "err_no_dest").into());
+    }
     let started = Local::now();
     let t0 = Instant::now();
     if !job.source.is_dir() {
         return Err(fill(tr(lg, "err_src"), &[("p", job.source.display().to_string())]));
     }
-    let (files, info) = scan(&job.source)?;
+    let inv = plan::inventory(&job.source)?;
+    let sel = job.selection();
 
-    // Vérifications préalables
     for d in &job.destinations {
         if !d.is_dir() {
             return Err(fill(tr(lg, "err_dest"), &[("p", d.display().to_string())]));
@@ -334,90 +332,121 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
         if d.starts_with(&job.source) {
             return Err(fill(tr(lg, "err_dest_in_src"), &[("p", d.display().to_string())]));
         }
+    }
+
+    // Copy folders: a new one per destination, or the earlier one when adding to it
+    let (dest_dirs, fname): (Vec<PathBuf>, String) = match &job.append_to {
+        Some(name) => {
+            let dirs: Vec<PathBuf> = job.destinations.iter().map(|d| d.join(name)).collect();
+            if let Some(bad) = dirs.iter().find(|d| !d.is_dir()) {
+                return Err(fill(tr(lg, "err_append"), &[("p", bad.display().to_string())]));
+            }
+            (dirs, name.clone())
+        }
+        None => {
+            let name = folder_name(&job.project, &inv.card.label, started);
+            (job.destinations.iter().map(|d| unique_dir(d, &name)).collect(), name)
+        }
+    };
+    let mut taken = HashSet::new();
+    if job.append_to.is_some() {
+        for d in &dest_dirs {
+            taken.extend(history::taken_paths(d));
+        }
+    }
+    let planned = plan::plan(&inv, &sel, &taken);
+    let total_bytes: u64 = planned.iter().map(|p| inv.files[p.file].size).sum();
+
+    for d in &job.destinations {
         if let Some(free) = free_space(d) {
-            if free < info.total_bytes {
+            if free < total_bytes {
                 return Err(fill(
                     tr(lg, "err_space"),
-                    &[
-                        ("p", d.display().to_string()),
-                        ("free", hb(lg, free)),
-                        ("need", hb(lg, info.total_bytes)),
-                    ],
+                    &[("p", d.display().to_string()), ("free", hb(lg, free)), ("need", hb(lg, total_bytes))],
                 ));
             }
         }
     }
-
-    let fname = folder_name(job, started);
-    let dest_dirs: Vec<PathBuf> = job.destinations.iter().map(|d| unique_dir(d, &fname)).collect();
-    for d in &dest_dirs {
-        fs::create_dir_all(d)
-            .map_err(|e| fill(tr(lg, "err_create"), &[("p", d.display().to_string()), ("e", e.to_string())]))?;
+    // nothing to copy (everything already copied, or nothing of the chosen kind): leave the disk untouched
+    let nothing = planned.is_empty();
+    if !nothing {
+        for d in &dest_dirs {
+            fs::create_dir_all(d).map_err(|e| fill(tr(lg, "err_create"), &[("p", d.display().to_string()), ("e", e.to_string())]))?;
+        }
     }
+    let mut records: Vec<history::Record> = dest_dirs
+        .iter()
+        .map(|d| {
+            history::load(d)
+                .filter(|r| r.card_id == inv.card.identity())
+                .unwrap_or_else(|| history::Record::new(inv.card.identity(), inv.card.label.clone()))
+        })
+        .collect();
+    let session = records.iter().map(|r| r.next_session()).max().unwrap_or(1);
 
     let n = dest_dirs.len() as u64;
-    // passes par fichier : 1 lecture de la carte, n relectures, + 1 relecture de la carte en option
-    let passes = 1 + n + job.source_reread as u64;
-    let work = info.total_bytes * passes;
-    emit(Event::Started {
-        total_files: files.len(),
-        total_bytes: info.total_bytes,
-        work_bytes: work,
-        folder_name: fname.clone(),
-    });
+    let readbacks = if job.verify == Verify::Full { n } else { 0 };
+    let passes = 1 + readbacks + job.source_reread as u64;
+    let work = total_bytes * passes;
+    emit(Event::Started { total_files: planned.len(), total_bytes, work_bytes: work, folder_name: fname.clone() });
     emit(Event::Log {
         level: "info".into(),
         message: fill(
             tr(lg, "msg_summary"),
             &[
-                ("card", info.card_label.clone()),
-                ("n", files.len().to_string()),
-                ("size", hb(lg, info.total_bytes)),
-                ("brand", info.brand_label.clone()),
+                ("card", inv.card.label.clone()),
+                ("n", planned.len().to_string()),
+                ("size", hb(lg, total_bytes)),
                 ("d", n.to_string()),
             ],
         ),
     });
 
     let mut done: u64 = 0;
-    let mut results: Vec<FileResult> = Vec::with_capacity(files.len());
+    let mut results: Vec<FileResult> = Vec::with_capacity(planned.len());
     let mut buf = rawio::AlignedBuf::new(BUF);
     let mut th = Throttle { last: Instant::now() };
     let mut cancelled = false;
+    let opts = CopyOpts { algo: job.algo, lang: lg, verify: job.verify, reread: job.source_reread };
 
-    for (i, f) in files.iter().enumerate() {
+    for (i, p) in planned.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
-        emit(Event::File { index: i, rel: f.rel.clone(), size: f.size });
-        let r = copy_and_verify(job.algo, lg, f, &dest_dirs, &mut buf, job.source_reread, cancel, &mut |phase, delta| {
+        let f = &inv.files[p.file];
+        emit(Event::File { index: i, rel: f.rel.clone(), size: f.size, item: f.item.map(|it| inv.items[it].id.clone()) });
+        let finals: Vec<PathBuf> = dest_dirs.iter().map(|d| d.join(&p.dest)).collect();
+        let r = copy_and_verify(&opts, f, &finals, &mut buf, cancel, &mut |phase, delta| {
             done += delta;
             if th.ready() {
                 emit(Event::Progress { done, total: work, phase, file_index: i });
             }
         });
-        // recaler le compteur si le fichier a échoué en cours de route
-        let expected: u64 = results.iter().map(|r| r.size).sum::<u64>() * passes + f.size * passes;
-        done = expected;
-        emit(Event::Progress { done, total: work, phase: Phase::Verify, file_index: i });
+        // keep the counter exact even when a file failed half way
+        done = (results.iter().map(|r| r.size).sum::<u64>() + f.size) * passes;
+        emit(Event::Progress { done, total: work, phase: Phase::Copy, file_index: i });
 
-        let res = match r {
+        let mut res = match r {
             Ok(res) => res,
             Err(e) => FileResult {
                 rel: f.rel.clone(),
+                dest: String::new(),
                 size: f.size,
                 source_hash: String::new(),
                 dests: vec![],
                 ok: false,
                 error: Some(e),
                 uncached: false,
+                item: None,
             },
         };
+        res.dest = p.dest.clone();
+        res.item = f.item;
         if !res.ok {
             emit(Event::Log {
                 level: "error".into(),
-                message: format!("{} {} : {}", tr(lg, "msg_fail"), res.rel, res.error.clone().unwrap_or_default()),
+                message: format!("{} {}：{}", tr(lg, "msg_fail"), res.rel, res.error.clone().unwrap_or_default()),
             });
         }
         emit(Event::FileResult { index: i, result: res.clone() });
@@ -428,39 +457,24 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
         }
     }
 
-    // La carte a-t-elle changé pendant le déchargement ?
-    let source_changes = if cancelled { vec![] } else { source_changes(lg, &job.source, &files, &results) };
+    let source_changes = if cancelled { vec![] } else { source_changes(lg, &job.source, &inv, &planned, &results) };
     for c in &source_changes {
         emit(Event::Log { level: "error".into(), message: c.clone() });
     }
 
-    // Statut par clip
-    let clips: Vec<ClipStatus> = info
-        .clips
-        .iter()
-        .map(|c| {
-            let ok = c.files.iter().all(|&i| results.get(i).map(|r| r.ok).unwrap_or(false));
-            let hash = if c.files.len() == 1 && !c.is_folder {
-                results.get(c.files[0]).map(|r| r.source_hash.clone()).filter(|h| !h.is_empty())
-            } else {
-                None
-            };
-            ClipStatus {
-                name: c.name.clone(),
-                rel_path: c.rel_path.clone(),
-                is_folder: c.is_folder,
-                brand: c.brand.label().to_string(),
-                file_count: c.files.len(),
-                bytes: c.bytes,
-                ok,
-                hash,
-            }
-        })
-        .collect();
+    // Reconciliation with the camera's index: every clip it lists must be on the card
+    let videos_wanted = matches!(job.filter, Filter::All | Filter::Video) && job.only_items.is_none();
+    let missing: Vec<String> = if videos_wanted { inv.missing.clone() } else { vec![] };
+    for m in &missing {
+        emit(Event::Log { level: "error".into(), message: fill(tr(lg, "msg_missing_clip"), &[("p", m.clone())]) });
+    }
 
+    let items = item_statuses(&inv, &sel, &planned, &results);
     let finished = Local::now();
     let secs = t0.elapsed().as_secs_f64().max(0.001);
     let files_ok = results.iter().filter(|r| r.ok).count();
+    let copied_bytes: u64 = results.iter().filter(|r| r.ok).map(|r| r.size).sum();
+    let level = if job.verify == Verify::Full { Level::Full } else { Level::Fast };
     let mut summary = Summary {
         job: job.clone(),
         folder_name: fname,
@@ -468,28 +482,55 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
         started,
         finished,
         duration_s: secs,
-        total_files: files.len(),
-        total_bytes: info.total_bytes,
+        card_label: inv.card.label.clone(),
+        card_model: inv.card.model.clone(),
+        card_format: inv.card.format.clone(),
+        brand: inv.brand.clone(),
+        total_files: planned.len(),
+        total_bytes,
         files_ok,
         files_failed: results.len() - files_ok,
         cancelled,
-        avg_mb_s: info.total_bytes as f64 / 1_000_000.0 / secs,
-        brand: info.brand_label.clone(),
-        clips,
-        uncached: results.iter().any(|r| r.ok) && results.iter().filter(|r| r.ok).all(|r| r.uncached),
+        avg_mb_s: copied_bytes as f64 / 1_000_000.0 / secs,
+        items,
+        uncached: job.verify == Verify::Full
+            && results.iter().any(|r| r.ok)
+            && results.iter().filter(|r| r.ok).all(|r| r.uncached),
         files: results,
         reports: vec![],
         source_changes,
+        missing,
+        session,
+        level,
         ok: false,
     };
     summary.ok = summary.success();
-    if summary.files_ok > 0 && !summary.uncached {
+    if job.verify == Verify::Full && summary.files_ok > 0 && !summary.uncached {
         emit(Event::Log { level: "warn".into(), message: tr(lg, "msg_cached_warn").into() });
     }
 
-    let mtimes: Vec<Option<filetime::FileTime>> = files.iter().map(|f| f.mtime).collect();
-    for d in &dest_dirs {
-        match report::write_all(&summary, d, &mtimes) {
+    // Record, checksum list and report in every copy folder
+    let rec_files: Vec<history::RecFile> = summary
+        .files
+        .iter()
+        .filter(|r| r.ok)
+        .map(|r| history::RecFile {
+            src: r.rel.clone(),
+            dest: r.dest.clone(),
+            size: r.size,
+            mtime: inv.files.iter().find(|f| f.rel == r.rel).map(|f| f.mtime_secs()).unwrap_or(0),
+            hash: r.source_hash.clone(),
+            algo: job.algo.mhl_tag().into(),
+        })
+        .collect();
+    for (d, rec) in dest_dirs.iter().zip(records.iter_mut()).filter(|_| !nothing) {
+        if !rec_files.is_empty() {
+            rec.sessions.push(history::Session { n: session, date: started, level, verified_at: None, files: rec_files.clone() });
+            if let Err(e) = history::save(d, rec) {
+                emit(Event::Log { level: "error".into(), message: fill(tr(lg, "err_report"), &[("p", d.display().to_string()), ("e", e)]) });
+            }
+        }
+        match report::write_all(&summary, &inv, d) {
             Ok(mut paths) => summary.reports.append(&mut paths),
             Err(e) => emit(Event::Log {
                 level: "error".into(),
@@ -502,220 +543,264 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
         message: if summary.success() {
             fill(
                 tr(lg, "msg_done"),
-                &[
-                    ("n", summary.files_ok.to_string()),
-                    ("s", format!("{secs:.0}")),
-                    ("r", format!("{:.0}", summary.avg_mb_s)),
-                ],
+                &[("n", summary.files_ok.to_string()), ("s", format!("{secs:.0}")), ("r", format!("{:.0}", summary.avg_mb_s))],
             )
         } else if cancelled {
             tr(lg, "msg_cancelled").into()
-        } else if summary.files_failed == 0 {
+        } else if summary.files_failed == 0 && summary.missing.is_empty() {
             fill(tr(lg, "msg_src_changed"), &[("n", summary.source_changes.len().to_string())])
         } else {
-            fill(tr(lg, "msg_done_errors"), &[("n", summary.files_failed.to_string())])
+            fill(tr(lg, "msg_done_errors"), &[("n", (summary.files_failed + summary.missing.len()).to_string())])
         },
     });
     emit(Event::Finished { summary: Box::new(summary.clone()) });
     Ok(summary)
 }
 
+fn item_statuses(inv: &Inventory, sel: &Selection, planned: &[Planned], results: &[FileResult]) -> Vec<ItemStatus> {
+    let mut out = vec![];
+    for (ix, it) in inv.items.iter().enumerate() {
+        if !plan::item_selected(inv, sel, ix) {
+            continue;
+        }
+        let skipped = sel.skip_items.contains(&it.id);
+        let mine: Vec<usize> = planned.iter().enumerate().filter(|(_, p)| inv.files[p.file].item == Some(ix)).map(|(k, _)| k).collect();
+        let copied = !mine.is_empty() && mine.iter().all(|&k| results.get(k).is_some());
+        let ok = skipped || (copied && mine.iter().all(|&k| results[k].ok));
+        let main = mine.first().and_then(|&k| results.get(k));
+        out.push(ItemStatus {
+            id: it.id.clone(),
+            name: it.name.clone(),
+            kind: it.kind,
+            ext: it.ext.clone(),
+            bytes: it.bytes,
+            duration_s: it.duration_s,
+            res: it.res.clone(),
+            fps: it.fps.clone(),
+            thumb: it.thumb.clone(),
+            copied,
+            skipped,
+            ok,
+            dest: main.map(|r| r.dest.clone()),
+            hash: main.map(|r| r.source_hash.clone()).filter(|h| !h.is_empty()),
+        });
+    }
+    out
+}
+
 fn part_path(final_path: &Path) -> PathBuf {
     let mut s = final_path.as_os_str().to_owned();
-    s.push(".bandua-part");
+    s.push(PART_SUFFIX);
     PathBuf::from(s)
 }
 
-/// Taille et date de modification actuelles d'un fichier source.
+/// Current size and modification time of a card file.
 fn source_sig(p: &Path) -> std::io::Result<(u64, filetime::FileTime)> {
     let md = fs::metadata(p)?;
     Ok((md.len(), filetime::FileTime::from_last_modification_time(&md)))
 }
 
-/// Le fichier source est-il resté tel qu'il était à l'analyse de la carte ?
-fn source_unchanged(f: &FileEntry) -> bool {
+/// Is the card file still the one listed at the start?
+fn source_unchanged(f: &CardFile) -> bool {
     match source_sig(&f.abs) {
         Ok((size, mt)) => size == f.size && f.mtime.is_none_or(|m| m == mt),
         Err(_) => false,
     }
 }
 
-/// Message d'erreur lisible pour une lecture bornée.
 fn read_err(lg: &str, what: &str, e: rawio::ReadError, expected: u64) -> String {
     match e {
-        rawio::ReadError::Io(e) => format!("{what} : {e}"),
-        rawio::ReadError::Short(got) => format!(
-            "{what} : {}",
-            fill(tr(lg, "err_short"), &[("got", got.to_string()), ("exp", expected.to_string())])
-        ),
-        rawio::ReadError::Long => format!("{what} : {}", fill(tr(lg, "err_long"), &[("exp", expected.to_string())])),
+        rawio::ReadError::Io(e) => format!("{what}：{e}"),
+        rawio::ReadError::Short(got) => {
+            format!("{what}：{}", fill(tr(lg, "err_short"), &[("got", got.to_string()), ("exp", expected.to_string())]))
+        }
+        rawio::ReadError::Long => format!("{what}：{}", fill(tr(lg, "err_long"), &[("exp", expected.to_string())])),
         rawio::ReadError::Abort(m) => m,
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Point d'injection des tests : appelé juste avant la seconde lecture de la carte.
+    /// Test hook: called just before the second card read.
     static BEFORE_REREAD: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    /// Test hook: called on each temporary copy right after it was flushed to disk.
+    static AFTER_WRITE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
-#[allow(clippy::too_many_arguments)]
-fn copy_and_verify(
+struct CopyOpts<'a> {
     algo: Algo,
-    lg: &str,
-    f: &FileEntry,
-    dest_dirs: &[PathBuf],
-    buf: &mut [u8],
+    lang: &'a str,
+    verify: Verify,
     reread: bool,
+}
+
+fn copy_and_verify(
+    o: &CopyOpts,
+    f: &CardFile,
+    finals: &[PathBuf],
+    buf: &mut [u8],
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Phase, u64),
 ) -> Result<FileResult, String> {
-    let finals: Vec<PathBuf> = dest_dirs.iter().map(|d| d.join(&f.rel)).collect();
     let parts: Vec<PathBuf> = finals.iter().map(|p| part_path(p)).collect();
-    // En cas d'échec avant la finalisation, on ne laisse aucun fichier partiel
-    copy_and_verify_inner(algo, lg, f, &finals, &parts, buf, reread, cancel, progress).inspect_err(|_| cleanup(&parts))
+    // nothing half-written is left behind when something fails before the rename
+    copy_and_verify_inner(o, f, finals, &parts, buf, cancel, progress).inspect_err(|_| cleanup(&parts))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn copy_and_verify_inner(
-    algo: Algo,
-    lg: &str,
-    f: &FileEntry,
+    o: &CopyOpts,
+    f: &CardFile,
     finals: &[PathBuf],
     parts: &[PathBuf],
     buf: &mut [u8],
-    reread: bool,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Phase, u64),
 ) -> Result<FileResult, String> {
+    let lg = o.lang;
     let cancelled = || -> Result<(), String> {
         if cancel.load(Ordering::Relaxed) {
-            Err("annulé".into())
+            Err(tr(lg, "cancelled_word").into())
         } else {
             Ok(())
         }
     };
 
-    // 0. La source est-elle toujours celle qu'on a analysée ?
+    // 0. Is the card file still the one listed?
     if !source_unchanged(f) {
         return Err(tr(lg, "err_src_changed").into());
     }
 
-    // 1. Copie : une lecture de la carte, écriture vers toutes les destinations
-    let (mut src, _) = rawio::open_uncached(&f.abs).map_err(|e| format!("ouverture source : {e}"))?;
+    // 1. Copy: one read of the card, written to every destination
+    let (mut src, _) = rawio::open_uncached(&f.abs).map_err(|e| format!("{}：{e}", tr(lg, "src_read")))?;
     let mut outs: Vec<File> = vec![];
     for p in parts {
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("dossier {} : {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("{}：{e}", parent.display()))?;
         }
-        let o = OpenOptions::new()
+        let out = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(p)
-            .map_err(|e| format!("création {} : {e}", p.display()))?;
-        rawio::prepare_write(&o);
-        outs.push(o);
+            .map_err(|e| format!("{} {}：{e}", tr(lg, "write"), p.display()))?;
+        rawio::prepare_write(&out);
+        outs.push(out);
     }
-    let mut h = hash::Hasher::new(algo);
+    let mut h = hash::Hasher::new(o.algo);
     rawio::read_sized(&mut src, f.size, buf, |data| {
         cancelled()?;
         h.update(data);
-        for (o, p) in outs.iter_mut().zip(parts) {
-            o.write_all(data).map_err(|e| format!("écriture {} : {e}", p.display()))?;
+        for (out, p) in outs.iter_mut().zip(parts) {
+            out.write_all(data).map_err(|e| format!("{} {}：{e}", tr(lg, "write"), p.display()))?;
         }
         progress(Phase::Copy, data.len() as u64);
         Ok(())
     })
-    .map_err(|e| read_err(lg, "lecture source", e, f.size))?;
+    .map_err(|e| read_err(lg, tr(lg, "src_read"), e, f.size))?;
     drop(src);
-    // Écriture physique sur les disques (F_FULLFSYNC sous macOS), puis vidage du cache
-    for o in &outs {
-        o.sync_all().map_err(|e| format!("synchronisation disque : {e}"))?;
-        rawio::drop_cache(o);
+    // physically on disk (F_FULLFSYNC on macOS), then out of the cache
+    for out in &outs {
+        out.sync_all().map_err(|e| format!("{}：{e}", tr(lg, "sync")))?;
+        rawio::drop_cache(out);
     }
     drop(outs);
     let source_hash = h.finish_hex();
-
-    // 2. Vérification : relecture de chaque copie depuis le disque, sans cache
-    let mut dests = vec![];
-    let mut uncached = true;
-    for p in parts {
-        let (mut rf, unc) = rawio::open_uncached(p).map_err(|e| format!("relecture {} : {e}", p.display()))?;
-        uncached &= unc;
-        let mut hh = hash::Hasher::new(algo);
-        rawio::read_sized(&mut rf, f.size, buf, |data| {
-            cancelled()?;
-            hh.update(data);
-            progress(Phase::Verify, data.len() as u64);
-            Ok(())
-        })
-        .map_err(|e| read_err(lg, &format!("relecture {}", p.display()), e, f.size))?;
-        let hx = hh.finish_hex();
-        dests.push(DestCheck { ok: hx == source_hash, hash: hx });
+    #[cfg(test)]
+    if let Some(hook) = AFTER_WRITE.with(|c| c.get()) {
+        parts.iter().for_each(|p| hook(p));
     }
 
-    // 3. Seconde lecture de la carte : un lecteur ou un câble qui flanche
-    //    ne renvoie pas deux fois les mêmes données
+    // 2. Check each copy
+    let mut dests = vec![];
+    let mut uncached = true;
+    let mut check_error: Option<String> = None;
+    for p in parts {
+        match o.verify {
+            Verify::Fast => {
+                // size of what actually landed on disk
+                let got = fs::metadata(p).map(|m| m.len()).map_err(|e| format!("{} {}：{e}", tr(lg, "readback"), p.display()))?;
+                if got != f.size && check_error.is_none() {
+                    check_error = Some(fill(tr(lg, "err_size"), &[("got", got.to_string()), ("exp", f.size.to_string())]));
+                }
+                dests.push(DestCheck { hash: String::new(), ok: got == f.size });
+                uncached = false;
+            }
+            Verify::Full => {
+                let (mut rf, unc) = rawio::open_uncached(p).map_err(|e| format!("{} {}：{e}", tr(lg, "readback"), p.display()))?;
+                uncached &= unc;
+                let mut hh = hash::Hasher::new(o.algo);
+                rawio::read_sized(&mut rf, f.size, buf, |data| {
+                    cancelled()?;
+                    hh.update(data);
+                    progress(Phase::Verify, data.len() as u64);
+                    Ok(())
+                })
+                .map_err(|e| read_err(lg, &format!("{} {}", tr(lg, "readback"), p.display()), e, f.size))?;
+                let hx = hh.finish_hex();
+                if hx != source_hash && check_error.is_none() {
+                    check_error = Some(tr(lg, "err_hash").into());
+                }
+                dests.push(DestCheck { ok: hx == source_hash, hash: hx });
+            }
+        }
+    }
+
+    // 3. Second card read: a failing reader or cable does not return the same data twice
     let mut source_error: Option<String> = None;
-    if reread {
+    if o.reread {
         #[cfg(test)]
         if let Some(hook) = BEFORE_REREAD.with(|c| c.get()) {
             hook(&f.abs);
         }
-        let mut h2 = hash::Hasher::new(algo);
-        let r = rawio::open_uncached(&f.abs)
-            .map_err(rawio::ReadError::Io)
-            .and_then(|(mut s2, _)| {
-                rawio::read_sized(&mut s2, f.size, buf, |data| {
-                    cancelled()?;
-                    h2.update(data);
-                    progress(Phase::Source, data.len() as u64);
-                    Ok(())
-                })
-            });
+        let mut h2 = hash::Hasher::new(o.algo);
+        let r = rawio::open_uncached(&f.abs).map_err(rawio::ReadError::Io).and_then(|(mut s2, _)| {
+            rawio::read_sized(&mut s2, f.size, buf, |data| {
+                cancelled()?;
+                h2.update(data);
+                progress(Phase::Source, data.len() as u64);
+                Ok(())
+            })
+        });
         match r {
             Ok(()) if h2.finish_hex() == source_hash => {}
             Ok(()) => source_error = Some(tr(lg, "err_src_unstable").into()),
             Err(rawio::ReadError::Abort(m)) => return Err(m),
-            Err(rawio::ReadError::Io(e)) => source_error = Some(format!("{} : {e}", tr(lg, "err_src_reread"))),
+            Err(rawio::ReadError::Io(e)) => source_error = Some(format!("{}：{e}", tr(lg, "err_src_reread"))),
             Err(_) => source_error = Some(tr(lg, "err_src_changed").into()),
         }
     }
 
-    // 4. La source a-t-elle changé pendant ce temps ?
+    // 4. Did the card file change meanwhile?
     if source_error.is_none() && !source_unchanged(f) {
         source_error = Some(tr(lg, "err_src_changed").into());
     }
 
-    // 5. Finalisation : renommage + date de modification d'origine,
-    //    ou marquage .HASH_ERREUR si quoi que ce soit est douteux
+    // 5. Final name and original modification time, or a visible failure marker
     let trusted = source_error.is_none() && dests.iter().all(|d| d.ok);
-    let mut error = source_error;
-    for ((p, fin), d) in parts.iter().zip(finals).zip(&dests) {
+    let mut error = source_error.or(check_error);
+    for (p, fin) in parts.iter().zip(finals) {
         if trusted {
             if let Err(e) = fs::rename(p, fin) {
-                error = Some(format!("renommage : {e}"));
+                error = Some(format!("{}：{e}", tr(lg, "rename")));
             } else if let Some(mt) = f.mtime {
                 let _ = filetime::set_file_mtime(fin, mt);
             }
         } else {
             let mut bad = fin.as_os_str().to_owned();
-            bad.push(".HASH_ERREUR");
+            bad.push(BAD_SUFFIX);
             let _ = fs::rename(p, PathBuf::from(bad));
-            if error.is_none() && !d.ok {
-                error = Some(tr(lg, "err_hash").into());
-            }
         }
     }
     Ok(FileResult {
         rel: f.rel.clone(),
+        dest: String::new(),
         size: f.size,
         source_hash,
         dests,
         ok: trusted && error.is_none(),
         error,
-        uncached,
+        uncached: o.verify == Verify::Full && uncached,
+        item: None,
     })
 }
 
@@ -725,55 +810,55 @@ fn cleanup(parts: &[PathBuf]) {
     }
 }
 
-/// Compare la carte en fin de déchargement avec son état initial :
-/// fichiers apparus (non copiés), disparus, ou modifiés après une copie réussie.
-fn source_changes(lg: &str, source: &Path, before: &[FileEntry], results: &[FileResult]) -> Vec<String> {
-    let after = match scan(source) {
-        Ok((files, _)) => files,
+/// Compares the card at the end with its state at the start: new media (not copied),
+/// copied files that changed or disappeared.
+fn source_changes(lg: &str, source: &Path, before: &Inventory, planned: &[Planned], results: &[FileResult]) -> Vec<String> {
+    let after = match plan::inventory(source) {
+        Ok(inv) => inv,
         Err(e) => return vec![fill(tr(lg, "chg_unreadable"), &[("e", e)])],
     };
+    let old: std::collections::HashMap<&str, &CardFile> = before.files.iter().map(|f| (f.rel.as_str(), f)).collect();
+    let new: std::collections::HashMap<&str, &CardFile> = after.files.iter().map(|f| (f.rel.as_str(), f)).collect();
     let mut changes = vec![];
-    let old: std::collections::HashMap<&str, (usize, &FileEntry)> =
-        before.iter().enumerate().map(|(i, f)| (f.rel.as_str(), (i, f))).collect();
-    let new: std::collections::HashMap<&str, &FileEntry> = after.iter().map(|f| (f.rel.as_str(), f)).collect();
-    for f in &after {
-        match old.get(f.rel.as_str()) {
-            None => changes.push(fill(tr(lg, "chg_added"), &[("p", f.rel.clone())])),
-            Some((i, o)) => {
-                // un fichier déjà en erreur a déjà son propre message
-                let copied_ok = results.get(*i).is_some_and(|r| r.ok);
-                if copied_ok && (o.size != f.size || o.mtime != f.mtime) {
-                    changes.push(fill(tr(lg, "chg_modified"), &[("p", f.rel.clone())]));
-                }
-            }
+    for f in &after.files {
+        if !old.contains_key(f.rel.as_str()) && !matches!(f.kind, FileKind::Thumb | FileKind::System) {
+            changes.push(fill(tr(lg, "chg_added"), &[("p", f.rel.clone())]));
         }
     }
-    for (i, f) in before.iter().enumerate() {
-        if !new.contains_key(f.rel.as_str()) && results.get(i).is_some_and(|r| r.ok) {
-            changes.push(fill(tr(lg, "chg_removed"), &[("p", f.rel.clone())]));
+    for (k, p) in planned.iter().enumerate() {
+        let copied_ok = results.get(k).is_some_and(|r| r.ok);
+        if !copied_ok {
+            continue;
+        }
+        let o = &before.files[p.file];
+        match new.get(o.rel.as_str()) {
+            None => changes.push(fill(tr(lg, "chg_removed"), &[("p", o.rel.clone())])),
+            Some(n) if n.size != o.size || n.mtime != o.mtime => changes.push(fill(tr(lg, "chg_modified"), &[("p", o.rel.clone())])),
+            _ => {}
         }
     }
     changes
 }
 
-pub fn human_bytes(b: u64) -> String {
-    hb("fr", b)
-}
-
-/// Taille lisible selon la langue (o/Ko/Mo en français, B/KB/MB sinon).
-pub fn hb(lang: &str, b: u64) -> String {
-    let units = if lang == "fr" { ["o", "Ko", "Mo", "Go", "To"] } else { ["B", "KB", "MB", "GB", "TB"] };
+/// Human-readable size (decimal units, like Finder).
+pub fn hb(_lang: &str, b: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
     let mut v = b as f64;
     let mut u = 0;
     while v >= 1000.0 && u < units.len() - 1 {
         v /= 1000.0;
         u += 1;
     }
-    let txt = if u == 0 { format!("{b} {}", units[0]) } else { format!("{v:.2} {}", units[u]) };
-    if lang == "en" { txt } else { txt.replace('.', ",") }
+    match u {
+        0 => format!("{b} B"),
+        _ if v >= 100.0 => format!("{v:.0} {}", units[u]),
+        _ => format!("{v:.1} {}", units[u]),
+    }
 }
 
-/// Une ligne du MHL
+// ------------------------------------------------------------------ re-verification
+
+/// One line of an MHL file
 struct MhlEntry {
     rel: String,
     size: Option<u64>,
@@ -793,58 +878,81 @@ fn parse_mhl(txt: &str) -> Result<Vec<MhlEntry>, String> {
         let (algo, hash) = [Algo::Xxh64, Algo::Xxh3, Algo::Md5, Algo::Sha1]
             .into_iter()
             .find_map(|a| tag(a.mhl_tag()).map(|h| (a, h.trim().to_ascii_lowercase())))
-            .ok_or_else(|| format!("aucun hash pour {rel}"))?;
+            .ok_or_else(|| format!("no checksum for {rel}"))?;
         let size = tag("size").and_then(|v| v.trim().parse::<u64>().ok());
         out.push(MhlEntry { rel: rel.replace('\\', "/"), size, algo, hash });
     }
     Ok(out)
 }
 
-/// Re-vérifie un dossier déjà copié à partir de son MHL, avec les mêmes
-/// événements de progression qu'un déchargement (clips, fichiers, progression).
-/// Les fichiers sont relus sans passer par le cache du système.
-pub fn reverify(
-    mhl: &Path,
-    lang: &str,
-    cancel: &AtomicBool,
-    emit: &mut dyn FnMut(Event),
-) -> Result<ReverifyReport, String> {
+/// Result of a re-verification.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReverifyReport {
+    pub folder: PathBuf,
+    pub checked: usize,
+    pub total_files: usize,
+    pub files_ok: usize,
+    /// Listed but not found
+    pub missing: usize,
+    /// Checksum (or size) no longer matches
+    pub mismatched: usize,
+    pub errors: Vec<String>,
+    /// Present in the folder but not listed (not verified)
+    pub extra: Vec<String>,
+    pub cancelled: bool,
+    pub ok: bool,
+    pub mhls: Vec<PathBuf>,
+    pub started: DateTime<Local>,
+    pub finished: DateTime<Local>,
+    pub duration_s: f64,
+    pub total_bytes: u64,
+    /// Every read bypassed the system cache
+    pub uncached: bool,
+    pub reports: Vec<PathBuf>,
+    #[serde(skip)]
+    pub files: Vec<FileResult>,
+}
+
+/// Re-verifies a copy folder against all its MHL lists: every file is read back from disk
+/// (bypassing the system cache) and its checksum compared. Marks the record as verified.
+pub fn reverify_folder(folder: &Path, lang: &str, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Result<ReverifyReport, String> {
     let lg = lang;
     let started = Local::now();
     let t0 = Instant::now();
-    let txt = fs::read_to_string(mhl).map_err(|e| format!("{} : {e}", mhl.display()))?;
-    let entries = parse_mhl(&txt)?;
-    if entries.is_empty() {
-        return Err(fill(tr(lg, "err_mhl_empty"), &[("p", mhl.display().to_string())]));
+    let mut mhls: Vec<PathBuf> = fs::read_dir(folder)
+        .map_err(|e| format!("{} : {e}", folder.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mhl")))
+        .collect();
+    mhls.sort();
+    if mhls.is_empty() {
+        return Err(fill(tr(lg, "err_no_mhl"), &[("p", folder.display().to_string())]));
     }
-    let root = mhl.parent().unwrap_or(Path::new(".")).to_path_buf();
-    // taille notée dans le MHL, sinon taille actuelle du fichier
+    // later lists win for the same file
+    let mut entries: Vec<MhlEntry> = vec![];
+    for m in &mhls {
+        let txt = fs::read_to_string(m).map_err(|e| format!("{} : {e}", m.display()))?;
+        for e in parse_mhl(&txt)? {
+            entries.retain(|x| x.rel != e.rel);
+            entries.push(e);
+        }
+    }
+    if entries.is_empty() {
+        return Err(fill(tr(lg, "err_mhl_empty"), &[("p", folder.display().to_string())]));
+    }
     let sizes: Vec<u64> = entries
         .iter()
-        .map(|e| e.size.or_else(|| fs::metadata(root.join(&e.rel)).ok().map(|m| m.len())).unwrap_or(0))
+        .map(|e| e.size.or_else(|| fs::metadata(folder.join(&e.rel)).ok().map(|m| m.len())).unwrap_or(0))
         .collect();
-    let pairs: Vec<(String, u64)> = entries.iter().zip(&sizes).map(|(e, &s)| (e.rel.clone(), s)).collect();
-    let clips = clips::group_clips(&pairs);
-    let brand = clips::dominant_brand(&clips);
     let total_bytes: u64 = sizes.iter().sum();
-    let folder_name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    emit(Event::Reverify {
-        info: ScanInfo {
-            source: root.clone(),
-            card_label: folder_name.clone(),
-            total_files: entries.len(),
-            total_bytes,
-            brand,
-            brand_label: brand.label().to_string(),
-            clips,
-        },
-    });
-    emit(Event::Started { total_files: entries.len(), total_bytes, work_bytes: total_bytes, folder_name: folder_name.clone() });
+    let fname = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    emit(Event::Started { total_files: entries.len(), total_bytes, work_bytes: total_bytes, folder_name: fname });
     emit(Event::Log {
         level: "info".into(),
         message: fill(
             tr(lg, "msg_reverify"),
-            &[("p", root.display().to_string()), ("n", entries.len().to_string()), ("size", hb(lg, total_bytes))],
+            &[("p", folder.display().to_string()), ("n", entries.len().to_string()), ("size", hb(lg, total_bytes))],
         ),
     });
 
@@ -860,8 +968,8 @@ pub fn reverify(
             cancelled = true;
             break;
         }
-        emit(Event::File { index: i, rel: e.rel.clone(), size });
-        let p = root.join(&e.rel);
+        emit(Event::File { index: i, rel: e.rel.clone(), size, item: None });
+        let p = folder.join(&e.rel);
         let mut h = hash::Hasher::new(e.algo);
         let base = done;
         let mut uncached = false;
@@ -871,7 +979,7 @@ pub fn reverify(
                 uncached = unc;
                 rawio::read_sized(&mut f, size, &mut buf, |d| {
                     if cancel.load(Ordering::Relaxed) {
-                        return Err("annulé".into());
+                        return Err(tr(lg, "cancelled_word").into());
                     }
                     h.update(d);
                     done += d.len() as u64;
@@ -913,43 +1021,51 @@ pub fn reverify(
         if ok {
             files_ok += 1;
         } else {
-            let m = format!("{} {} : {}", tr(lg, "msg_fail"), e.rel, error.clone().unwrap_or_default());
+            let m = format!("{} {}：{}", tr(lg, "msg_fail"), e.rel, error.clone().unwrap_or_default());
             emit(Event::Log { level: "error".into(), message: m.clone() });
             errors.push(m);
         }
-        let missing_file = error.as_deref() == Some(tr(lg, "err_missing"));
+        let is_missing = error.as_deref() == Some(tr(lg, "err_missing"));
         let result = FileResult {
             rel: e.rel.clone(),
+            dest: e.rel.clone(),
             size,
             source_hash: e.hash.clone(),
-            dests: if missing_file { vec![] } else { vec![DestCheck { ok, hash: actual }] },
+            dests: if is_missing { vec![] } else { vec![DestCheck { ok, hash: actual }] },
             ok,
             error,
             uncached,
+            item: None,
         };
         emit(Event::FileResult { index: i, result: result.clone() });
         results.push(result);
     }
 
-    // Fichiers présents dans le dossier mais absents du MHL
+    // Files in the folder that no list mentions (our own reports and record excluded)
     let mut extra = vec![];
     if !cancelled {
-        let listed: std::collections::HashSet<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
-        let stem = mhl.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        if let Ok((files, _)) = scan(&root) {
-            for f in files {
-                let own_report = !f.rel.contains('/') && f.rel.starts_with(&stem);
-                if !listed.contains(f.rel.as_str()) && !own_report {
-                    extra.push(f.rel);
-                }
+        let listed: HashSet<String> = entries.iter().map(|e| e.rel.to_ascii_lowercase()).collect();
+        let stem = folder.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        for w in walkdir::WalkDir::new(folder).into_iter().flatten() {
+            if !w.file_type().is_file() {
+                continue;
+            }
+            let Ok(rel) = w.path().strip_prefix(folder) else { continue };
+            let rel = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            // our own files: the record, and the lists and reports named after the folder
+            let low = name.to_ascii_lowercase();
+            let ours = !rel.contains('/')
+                && (name.starts_with(history::RECORD_FILE)
+                    || (low.starts_with(&stem) && (low.ends_with(".mhl") || low.ends_with(".html"))));
+            if !listed.contains(&rel.to_ascii_lowercase()) && !ours && !plan::is_junk(name) {
+                extra.push(rel);
             }
         }
+        extra.sort();
         for (n, x) in extra.iter().enumerate() {
             if n == 20 {
-                emit(Event::Log {
-                    level: "warn".into(),
-                    message: fill(tr(lg, "msg_extra_more"), &[("n", (extra.len() - 20).to_string())]),
-                });
+                emit(Event::Log { level: "warn".into(), message: fill(tr(lg, "msg_extra_more"), &[("n", (extra.len() - 20).to_string())]) });
                 break;
             }
             emit(Event::Log { level: "warn".into(), message: fill(tr(lg, "msg_extra"), &[("p", x.clone())]) });
@@ -967,9 +1083,8 @@ pub fn reverify(
             fill(tr(lg, "msg_reverify_err"), &[("n", errors.len().to_string())])
         },
     });
-    let algos: std::collections::BTreeSet<&str> = entries.iter().map(|e| e.algo.label()).collect();
     let mut report = ReverifyReport {
-        folder: root,
+        folder: folder.to_path_buf(),
         checked,
         total_files: entries.len(),
         files_ok,
@@ -979,8 +1094,7 @@ pub fn reverify(
         extra,
         cancelled,
         ok,
-        mhl: mhl.to_path_buf(),
-        algo: algos.into_iter().collect::<Vec<_>>().join(", "),
+        mhls,
         started,
         finished: Local::now(),
         duration_s: t0.elapsed().as_secs_f64().max(0.001),
@@ -989,7 +1103,14 @@ pub fn reverify(
         reports: vec![],
         files: results,
     };
-    // Trace écrite dans le dossier vérifié (un disque en lecture seule n'est pas une erreur)
+    if ok {
+        if let Some(mut rec) = history::load(folder) {
+            let now = Local::now();
+            rec.sessions.iter_mut().for_each(|s| s.verified_at = Some(now));
+            let _ = history::save(folder, &rec);
+        }
+    }
+    // a read-only disk is not an error for the verification itself
     match report::write_reverify(&report, lg) {
         Ok(p) => report.reports = p,
         Err(e) => emit(Event::Log {
@@ -1001,225 +1122,11 @@ pub fn reverify(
     Ok(report)
 }
 
-/// Re-vérification sans interface (outil en ligne de commande, tests) :
-/// renvoie le nombre de fichiers contrôlés et les erreurs.
-pub fn verify_mhl(mhl: &Path, cancel: &AtomicBool) -> Result<(usize, Vec<String>), String> {
-    let r = reverify(mhl, "fr", cancel, &mut |_| {})?;
+/// Re-verification without an interface: number of files checked and the errors.
+pub fn verify_folder(folder: &Path, cancel: &AtomicBool) -> Result<(usize, Vec<String>), String> {
+    let r = reverify_folder(folder, "zh", cancel, &mut |_| {})?;
     Ok((r.checked, r.errors))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tmp(name: &str) -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/test-tmp")
-            .join(format!("engine-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    /// Carte factice : un clip RED et un fichier isolé, tailles non alignées
-    fn card(root: &Path) -> PathBuf {
-        let src = root.join("A001_RED");
-        let clip = src.join("A001_C001_1106AB.RDM/A001_C001_1106AB_001.R3D");
-        fs::create_dir_all(clip.parent().unwrap()).unwrap();
-        fs::write(&clip, (0..3_000_123u32).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
-        fs::write(src.join("A001_C001_1106AB.RDM/A001_C001_1106AB.RTN"), b"meta").unwrap();
-        fs::write(src.join("notes.txt"), b"").unwrap();
-        src
-    }
-
-    fn job(src: &Path, dests: Vec<PathBuf>) -> Job {
-        Job {
-            source: src.to_path_buf(),
-            destinations: dests,
-            project: "TEST".into(),
-            day: String::new(),
-            camera: String::new(),
-            card: String::new(),
-            operator: String::new(),
-            notes: String::new(),
-            algo: Algo::Xxh64,
-            lang: "fr".into(),
-            source_reread: true,
-        }
-    }
-
-    fn dests(root: &Path, n: usize) -> Vec<PathBuf> {
-        (0..n)
-            .map(|i| {
-                let d = root.join(format!("dest{i}"));
-                fs::create_dir_all(&d).unwrap();
-                d
-            })
-            .collect()
-    }
-
-    fn leftovers(dir: &Path) -> Vec<String> {
-        WalkDir::new(dir)
-            .into_iter()
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".bandua-part") || n.ends_with(".HASH_ERREUR"))
-            .collect()
-    }
-
-    #[test]
-    fn offload_two_destinations() {
-        let root = tmp("ok");
-        let src = card(&root);
-        let d = dests(&root, 2);
-        let mut work = 0;
-        let mut done = 0;
-        let s = run(&job(&src, d.clone()), &AtomicBool::new(false), &mut |e| match e {
-            Event::Started { work_bytes, total_bytes, .. } => {
-                assert_eq!(work_bytes, total_bytes * 4); // copie + 2 relectures + relecture carte
-                work = work_bytes;
-            }
-            Event::Progress { done: dn, .. } => done = dn,
-            _ => {}
-        })
-        .unwrap();
-        assert!(s.success(), "{:?}", s.files.iter().filter(|f| !f.ok).collect::<Vec<_>>());
-        assert!(s.ok && s.source_changes.is_empty());
-        assert_eq!(done, work);
-        #[cfg(target_os = "linux")]
-        assert!(s.uncached);
-        for dd in &s.dest_dirs {
-            for f in &s.files {
-                assert_eq!(fs::read(dd.join(&f.rel)).unwrap(), fs::read(src.join(&f.rel)).unwrap());
-            }
-            assert!(leftovers(dd).is_empty());
-        }
-        let mhl = s.reports.iter().find(|p| p.extension().is_some_and(|e| e == "mhl")).unwrap();
-        let (n, errs) = verify_mhl(mhl, &AtomicBool::new(false)).unwrap();
-        assert_eq!((n, errs.len()), (3, 0));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn single_read_option() {
-        let root = tmp("single");
-        let src = card(&root);
-        let mut j = job(&src, dests(&root, 1));
-        j.source_reread = false;
-        let s = run(&j, &AtomicBool::new(false), &mut |e| {
-            if let Event::Started { work_bytes, total_bytes, .. } = e {
-                assert_eq!(work_bytes, total_bytes * 2);
-            }
-        })
-        .unwrap();
-        assert!(s.success());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Le lecteur renvoie d'autres données à la seconde lecture (même taille, même date)
-    #[test]
-    fn unstable_reader_is_detected() {
-        fn flip(p: &Path) {
-            if p.extension().is_some_and(|e| e == "R3D") {
-                let mt = filetime::FileTime::from_last_modification_time(&fs::metadata(p).unwrap());
-                let mut data = fs::read(p).unwrap();
-                data[1_234_567] ^= 0x01;
-                fs::write(p, data).unwrap();
-                filetime::set_file_mtime(p, mt).unwrap();
-            }
-        }
-        let root = tmp("unstable");
-        let src = card(&root);
-        BEFORE_REREAD.with(|c| c.set(Some(flip)));
-        let s = run(&job(&src, dests(&root, 1)), &AtomicBool::new(false), &mut |_| {}).unwrap();
-        BEFORE_REREAD.with(|c| c.set(None));
-        assert!(!s.success());
-        let bad: Vec<_> = s.files.iter().filter(|f| !f.ok).collect();
-        assert_eq!(bad.len(), 1);
-        assert_eq!(bad[0].error.as_deref(), Some(tr("fr", "err_src_unstable")));
-        // la copie douteuse est marquée, pas présentée comme bonne
-        assert_eq!(leftovers(&s.dest_dirs[0]).len(), 1);
-        assert!(!s.dest_dirs[0].join(&bad[0].rel).exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// La caméra (ou quelqu'un) écrit sur la carte pendant le déchargement
-    #[test]
-    fn source_changes_are_detected() {
-        let root = tmp("changes");
-        let src = card(&root);
-        let src2 = src.clone();
-        let s = run(&job(&src, dests(&root, 1)), &AtomicBool::new(false), &mut |e| {
-            if let Event::File { index: 0, .. } = e {
-                // un fichier pas encore copié grossit, un nouveau fichier apparaît
-                fs::write(src2.join("notes.txt"), b"ajout").unwrap();
-                fs::write(src2.join("A001_C002_1106XY.RDM.txt"), b"nouveau").unwrap();
-            }
-        })
-        .unwrap();
-        assert!(!s.success() && !s.ok);
-        let bad: Vec<_> = s.files.iter().filter(|f| !f.ok).map(|f| f.rel.as_str()).collect();
-        assert_eq!(bad, vec!["notes.txt"]);
-        assert_eq!(s.source_changes.len(), 1);
-        assert!(s.source_changes[0].contains("A001_C002_1106XY.RDM.txt"));
-        assert!(leftovers(&s.dest_dirs[0]).is_empty());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Re-vérification : fichier abîmé, fichier supprimé, fichier ajouté
-    #[test]
-    fn reverify_reports_problems() {
-        let root = tmp("reverify");
-        let src = card(&root);
-        let s = run(&job(&src, dests(&root, 1)), &AtomicBool::new(false), &mut |_| {}).unwrap();
-        let dir = &s.dest_dirs[0];
-        let mhl = s.reports.iter().find(|p| p.extension().is_some_and(|e| e == "mhl")).unwrap();
-
-        let ok = reverify(mhl, "fr", &AtomicBool::new(false), &mut |_| {}).unwrap();
-        assert!(ok.ok && ok.extra.is_empty(), "{:?}", ok.extra);
-        assert_eq!((ok.checked, ok.files_ok), (3, 3));
-
-        let r3d = dir.join("A001_C001_1106AB.RDM/A001_C001_1106AB_001.R3D");
-        let mut data = fs::read(&r3d).unwrap();
-        data[10] ^= 0xff;
-        fs::write(&r3d, data).unwrap();
-        fs::remove_file(dir.join("notes.txt")).unwrap();
-        fs::write(dir.join("ajout.txt"), b"x").unwrap();
-        let mut clips = 0;
-        let mut finished = false;
-        let bad = reverify(mhl, "en", &AtomicBool::new(false), &mut |e| match e {
-            Event::Reverify { info } => clips = info.clips.len(),
-            Event::ReverifyFinished { .. } => finished = true,
-            _ => {}
-        })
-        .unwrap();
-        assert!(finished && clips >= 1);
-        assert!(!bad.ok);
-        assert_eq!((bad.files_ok, bad.missing, bad.mismatched), (1, 1, 1));
-        assert_eq!(bad.extra, vec!["ajout.txt".to_string()]);
-        assert_eq!(bad.reports.len(), 2);
-        assert!(bad.reports.iter().all(|p| p.exists()));
-        if std::env::var_os("BANDUA_KEEP").is_some() {
-            return; // garder les rapports pour les regarder
-        }
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    /// Un fichier modifié sur la carte après avoir été copié avec succès
-    #[test]
-    fn change_after_copy_is_detected() {
-        let root = tmp("after");
-        let src = card(&root);
-        let src2 = src.clone();
-        let s = run(&job(&src, dests(&root, 1)), &AtomicBool::new(false), &mut |e| {
-            if let Event::FileResult { index: 0, result } = e {
-                fs::write(src2.join(&result.rel), b"ecrase").unwrap();
-            }
-        })
-        .unwrap();
-        assert_eq!(s.files_failed, 0);
-        assert!(!s.success());
-        assert_eq!(s.source_changes.len(), 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+mod tests;
