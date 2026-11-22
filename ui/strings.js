@@ -64,6 +64,8 @@ const STRINGS = {
     dup_skip: "跳过重复的",
     dup_all: "全部重新拷",
     n_items: "{n} 条",
+    fatal_title: "没有完成",
+    got_it: "知道了",
     // cancel dialog
     cancel_title: "取消拷贝？",
     cancel_kept: "已完成",

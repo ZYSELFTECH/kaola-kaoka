@@ -226,8 +226,14 @@ function tileHTML(it) {
     ? `<span class="dur num">${fmtClock(it.duration)}</span><span class="ext">${esc(it.ext)}</span>`
     : "";
   const meta = it.kind === "video" ? `${esc(it.res)}${EM}${esc(it.fps)}` : esc(it.ext);
+  // thumbnails come as data: URLs (demo) or are read from the card when the tile scrolls into view
+  const img = it.thumb
+    ? `<img src="${esc(it.thumb)}" alt="" draggable="false">`
+    : it.thumbRel
+      ? `<img data-thumb="${esc(it.id)}" alt="" draggable="false">`
+      : `<span class="noimg">${esc(it.ext)}</span>`;
   return `<div class="tile ${state}" data-id="${esc(it.id)}">
-    <div class="thumb"><img src="${esc(it.thumb)}" alt="" loading="lazy" draggable="false">${over}${badge}${bar}</div>
+    <div class="thumb">${img}${over}${badge}${bar}</div>
     <div class="tile-name">${esc(it.name)}</div>
     <div class="tile-meta"><span>${meta}</span><span class="num">${fmtBytes(it.bytes)}</span></div>
   </div>`;
@@ -260,6 +266,37 @@ function renderClips() {
     renderDock();
   }));
   grid.innerHTML = sel.length ? sel.map(tileHTML).join("") : `<div class="grid-empty">—</div>`;
+  hydrateThumbs(grid);
+}
+
+const thumbObserver = "IntersectionObserver" in window
+  ? new IntersectionObserver((entries) => {
+      for (const en of entries) {
+        if (en.isIntersecting) {
+          thumbObserver.unobserve(en.target);
+          loadThumb(en.target);
+        }
+      }
+    }, { root: $("grid"), rootMargin: "300px" })
+  : null;
+
+function hydrateThumbs(scope) {
+  scope.querySelectorAll("img[data-thumb]:not([src])").forEach((img) => (thumbObserver ? thumbObserver.observe(img) : loadThumb(img)));
+}
+
+async function loadThumb(img) {
+  const c = card();
+  const it = c?.items.find((x) => x.id === img.dataset.thumb);
+  if (!it || !it.thumbRel || typeof api.thumb !== "function") return;
+  it.thumbLoading ??= api.thumb(c.id, it.thumbRel).then((url) => {
+    if (url) it.thumb = url;
+    else it.thumbRel = null; // no preview: show the file type instead
+    return url;
+  });
+  const url = await it.thumbLoading;
+  if (!img.isConnected) return;
+  if (url) img.src = url;
+  else img.outerHTML = `<span class="noimg">${esc(it.ext)}</span>`;
 }
 
 function updateTile(id) {
@@ -275,10 +312,9 @@ function updateTile(id) {
     return;
   }
   old.outerHTML = tileHTML(it);
-  if (st.state === "copying") {
-    const fresh = document.querySelector(`.tile[data-id="${CSS.escape(id)}"]`);
-    fresh?.scrollIntoView({ block: "nearest" });
-  }
+  const fresh = document.querySelector(`.tile[data-id="${CSS.escape(id)}"]`);
+  if (fresh) hydrateThumbs(fresh);
+  if (st.state === "copying") fresh?.scrollIntoView({ block: "nearest" });
 }
 
 // ------------------------------------------------------------------ dock
@@ -345,8 +381,12 @@ function renderDock() {
     buttons = `<button class="btn primary" id="next">${t("next_card")}</button>`;
   } else if (r.status === "error") {
     head = `<span class="result bad">${ICON.alert}${t("done_err", { n: r.failed })}</span>`;
-    buttons = `<button class="btn" id="reveal">${t("reveal")}</button>
-      <button class="btn primary" id="retry">${t("retry_failed")}</button>`;
+    // clips that failed can be copied again; other problems (missing clip, card changed) need a look
+    buttons = r.failed_ids?.length
+      ? `<button class="btn" id="reveal">${t("reveal")}</button>
+      <button class="btn primary" id="retry">${t("retry_failed")}</button>`
+      : `<button class="btn" id="reveal">${t("reveal")}</button>
+      <button class="btn primary" id="next">${t("next_card")}</button>`;
   } else {
     head = `<span class="result ok">${ICON.check}${t("done_ok")}</span>`;
     buttons = `<button class="btn" id="reveal">${t("reveal")}</button>
@@ -399,9 +439,19 @@ function resetRun() {
   S.job = null;
 }
 
-function nextCard() {
+async function nextCard() {
   resetRun();
   S.verify = S.settings.verify;
+  if (S.cardsDirty) await reloadCards();
+  else renderAll();
+}
+
+async function reloadCards() {
+  S.cardsDirty = false;
+  S.cards = await api.listCards();
+  if (!S.cards.some((c) => c.id === S.cardId)) S.cardId = S.cards[0]?.id ?? null;
+  S.filter = "all";
+  resetRun();
   renderAll();
 }
 
@@ -411,7 +461,7 @@ async function start() {
   const job = {
     card_id: c.id,
     items: selectedItems().map((i) => i.id),
-    include_other: S.filter === "all",
+    filter: S.filter,
     dest: S.dest.path,
     project: S.project,
     folder_name: folderName(),
@@ -452,9 +502,9 @@ function retryFailed() {
   // Retry only the failed clips, into the same folder; clips that already finished keep their state.
   for (const id of r.failed_ids) S.items.delete(id);
   const all = S.job.items;
-  const job = { ...S.job, items: r.failed_ids, skip: [], append_to: r.folder };
+  const job = { ...S.job, items: r.failed_ids, skip: [], append_to: r.folder, retry: true };
   run(job, { keepItems: true });
-  S.job = { ...job, items: all }; // later actions (补校验) cover the whole card, not only the retried clips
+  S.job = { ...job, items: all, retry: false }; // later actions (补校验) cover the whole card, not only the retried clips
 }
 
 function reverify() {
@@ -509,10 +559,32 @@ api.onEvent((e) => {
     case "reverify_finished":
       S.phase = "done";
       S.result = { kind: "reverify", ...e, level: "full" };
+      refreshDest();
       renderAll();
       break;
+    case "fatal": {
+      // the task stopped before or while running: back to where the user was
+      const wasReverify = S.phase === "reverifying" && S.reverifyOf;
+      if (wasReverify) {
+        S.phase = "done";
+        S.result = S.reverifyOf;
+      } else {
+        resetRun();
+      }
+      renderAll();
+      showError(e.message);
+      break;
+    }
   }
+  if (e.type === "finished") refreshDest();
 });
+
+async function refreshDest() {
+  if (S.dest && typeof api.refreshDest === "function") {
+    S.dest = (await api.refreshDest(S.dest.path)) || S.dest;
+    renderDest();
+  }
+}
 
 api.onCardsChanged(async (what) => {
   if (what === "space") {
@@ -521,12 +593,12 @@ api.onCardsChanged(async (what) => {
     renderDock();
     return;
   }
-  if (busy()) return;
-  S.cards = await api.listCards();
-  if (!S.cards.some((c) => c.id === S.cardId)) S.cardId = S.cards[0]?.id ?? null;
-  S.filter = "all";
-  resetRun();
-  renderAll();
+  // never pull the results away while they are on screen: refresh on "拷下一张"
+  if (busy() || S.phase === "done") {
+    S.cardsDirty = true;
+    return;
+  }
+  await reloadCards();
 });
 
 // ------------------------------------------------------------------ sheets
@@ -568,6 +640,15 @@ function askDuplicate(dup) {
     root.querySelectorAll("[data-a]").forEach((b) => (b.onclick = () => close(b.dataset.a)));
     root.querySelector(".btn.primary")?.focus();
   });
+}
+
+function showError(message) {
+  const { root, close } = sheet(`
+    <h2>${t("fatal_title")}</h2>
+    <div class="rows"><div class="row"><span class="k wrap">${esc(message)}</span></div></div>
+    <div class="actions"><button class="btn primary" data-a="ok">${t("got_it")}</button></div>`);
+  root.querySelector('[data-a="ok"]').onclick = () => close();
+  root.querySelector('[data-a="ok"]').focus();
 }
 
 function confirmCancel() {
@@ -634,6 +715,7 @@ function renderAll() {
 }
 
 async function init() {
+  if (!api.demo) document.body.classList.add("in-app");
   $("settingsBtn").onclick = openSettings;
   S.cards = await api.listCards();
   S.cardId = S.cards[0]?.id ?? null;

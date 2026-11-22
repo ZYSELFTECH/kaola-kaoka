@@ -20,6 +20,7 @@ pub mod i18n;
 pub mod plan;
 pub mod rawio;
 mod report;
+pub mod thumb;
 
 pub use hash::Algo;
 pub use history::{Duplicates, Level};
@@ -698,9 +699,9 @@ fn copy_and_verify_inner(
     })
     .map_err(|e| read_err(lg, tr(lg, "src_read"), e, f.size))?;
     drop(src);
-    // physically on disk (F_FULLFSYNC on macOS), then out of the cache
+    // physically on disk (F_FULLFSYNC on macOS, plain fsync on network shares), then out of the cache
     for out in &outs {
-        out.sync_all().map_err(|e| format!("{}：{e}", tr(lg, "sync")))?;
+        rawio::flush_to_disk(out).map_err(|e| format!("{}：{e}", tr(lg, "sync")))?;
         rawio::drop_cache(out);
     }
     drop(outs);

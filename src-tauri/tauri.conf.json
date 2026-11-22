@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Bandua",
-  "version": "0.2.0",
-  "identifier": "com.domingoolmomartin.bandua",
+  "productName": "考拉考卡",
+  "version": "0.1.0",
+  "identifier": "app.kaolakaoka.desktop",
   "build": {
     "frontendDist": "../ui"
   },
@@ -10,33 +10,41 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Bandua",
-        "width": 1280,
-        "height": 820,
-        "minWidth": 1040,
-        "minHeight": 680,
-        "theme": "Dark",
-        "backgroundColor": "#0d0e10"
+        "title": "考拉考卡",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 960,
+        "minHeight": 640,
+        "theme": "Light",
+        "backgroundColor": "#f6f6f6",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["app"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
-      "icons/icon.png",
+      "icons/128x128@2x.png",
       "icons/icon.icns",
-      "icons/icon.ico"
+      "icons/icon.png"
     ],
-    "publisher": "Domingo Olmo Martin",
-    "copyright": "© 2026 Domingo Olmo Martin. MIT License.",
+    "resources": {
+      "../LICENSE": "LICENSE.txt"
+    },
+    "publisher": "考拉考卡",
+    "copyright": "© 2026 考拉考卡 contributors. Based on Bandua © 2026 Domingo Olmo Martin. MIT License.",
     "category": "Video",
-    "shortDescription": "Déchargement de rushes avec vérification par hash",
-    "longDescription": "Bandua copie les cartes caméra vers plusieurs destinations, vérifie chaque copie par hash et produit log, MHL et rapport PDF."
+    "shortDescription": "拷卡与校验",
+    "longDescription": "考拉考卡把相机存储卡拷到硬盘，摊平片段、校验文件，并生成校验清单和报告。基于 Bandua。",
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    }
   }
 }

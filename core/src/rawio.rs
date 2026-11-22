@@ -115,6 +115,37 @@ pub fn drop_cache(_f: &File) -> bool {
     }
 }
 
+/// Make a written file durable. On macOS this asks the drive itself to flush (F_FULLFSYNC,
+/// what `sync_all` does). Network shares (SMB, NFS) and some other file systems refuse
+/// F_FULLFSYNC; for those, fall back to a plain fsync, which still hands the data to the server.
+pub fn flush_to_disk(f: &File) -> io::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = f.as_raw_fd();
+        full_or_plain(f.sync_all(), || {
+            if unsafe { libc::fsync(fd) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        f.sync_all()
+    }
+}
+
+/// The full flush's result, or the plain flush when the file system does not support the full one.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
+fn full_or_plain(full: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    match full {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOTTY)) => plain(),
+        other => other,
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn set_nocache(f: &File) -> bool {
     use std::os::unix::io::AsRawFd;
@@ -172,6 +203,31 @@ pub fn read_sized(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn unsupported_full_flush_falls_back_to_plain() {
+        let unsupported = || Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        // a network share refuses F_FULLFSYNC: the plain flush is used
+        let mut plain_called = false;
+        assert!(full_or_plain(unsupported(), || {
+            plain_called = true;
+            Ok(())
+        })
+        .is_ok());
+        assert!(plain_called);
+        // the plain flush's own failure is reported
+        assert!(full_or_plain(unsupported(), || Err(io::Error::from_raw_os_error(libc::EIO))).is_err());
+        // a real failure of the full flush (disk error) is not hidden
+        let r = full_or_plain(Err(io::Error::from_raw_os_error(libc::EIO)), || Ok(()));
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EIO));
+        // success needs nothing else
+        assert!(full_or_plain(Ok(()), || panic!("not needed")).is_ok());
+        // and the real thing works on a local disk
+        let d = tmp("flush");
+        let mut f = File::create(d.join("f.bin")).unwrap();
+        f.write_all(b"data").unwrap();
+        flush_to_disk(&f).unwrap();
+    }
 
     /// Dossier de test sur le disque du projet (pas /tmp, souvent en mémoire)
     fn tmp(name: &str) -> std::path::PathBuf {

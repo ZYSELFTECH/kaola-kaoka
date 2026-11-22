@@ -16,6 +16,7 @@
 //!   --algo xxh64|xxh3|md5|sha1
 //!   --lang zh|en
 //!   --json                print the summary as JSON on stdout (messages go to stderr)
+//!   --events              print every engine event as one JSON line on stdout (what the app receives)
 
 use kaola_core::{check_duplicates, reverify_folder, run, scan, Algo, Event, Filter, Job, Layout, Verify};
 use std::path::PathBuf;
@@ -55,13 +56,17 @@ fn main() {
         Some("--reverify") => {
             let folder = args.get(1).unwrap_or_else(|| usage("--reverify needs a folder"));
             let lang = if args.iter().any(|a| a == "en") { "en" } else { "zh" };
+            let events = args.iter().any(|a| a == "--events");
             match reverify_folder(&PathBuf::from(folder), lang, &cancel, &mut |e| {
+                if events {
+                    println!("{}", serde_json::to_string(&e).unwrap_or_default());
+                }
                 if let Event::Log { level, message } = e {
                     eprintln!("[{level}] {message}");
                 }
             }) {
                 Ok(r) => {
-                    println!("checked {} / {}, ok {}, missing {}, mismatched {}", r.checked, r.total_files, r.files_ok, r.missing, r.mismatched);
+                    eprintln!("checked {} / {}, ok {}, missing {}, mismatched {}", r.checked, r.total_files, r.files_ok, r.missing, r.mismatched);
                     exit(if r.ok { 0 } else { 1 });
                 }
                 Err(e) => {
@@ -76,6 +81,7 @@ fn main() {
     let mut pos: Vec<PathBuf> = vec![];
     let mut job = Job::new(PathBuf::new(), vec![]);
     let mut json = false;
+    let mut events = false;
     let mut skip_dups = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -87,6 +93,7 @@ fn main() {
             "--reread" => job.source_reread = true,
             "--no-split" => job.split = false,
             "--json" => json = true,
+            "--events" => events = true,
             "--skip-duplicates" => skip_dups = true,
             "--verify" => {
                 job.verify = match value("--verify").as_str() {
@@ -144,16 +151,21 @@ fn main() {
         }
     }
 
-    let res = run(&job, &cancel, &mut |e| match e {
-        Event::Log { level, message } => eprintln!("[{level}] {message}"),
-        Event::FileResult { result, .. } if !result.ok => eprintln!("  ERROR {}", result.rel),
-        _ => {}
+    let res = run(&job, &cancel, &mut |e| {
+        if events {
+            println!("{}", serde_json::to_string(&e).unwrap_or_default());
+        }
+        match e {
+            Event::Log { level, message } => eprintln!("[{level}] {message}"),
+            Event::FileResult { result, .. } if !result.ok => eprintln!("  ERROR {}", result.rel),
+            _ => {}
+        }
     });
     match res {
         Ok(s) => {
             if json {
                 print_json(&s);
-            } else {
+            } else if !events {
                 for r in &s.reports {
                     println!("report: {}", r.display());
                 }

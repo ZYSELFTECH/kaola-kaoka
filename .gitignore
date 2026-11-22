@@ -3,3 +3,4 @@ src-tauri/gen/
 docs/tools/out/
 testdata/cards/
 testdata/out/
+ui/dev/recordings/

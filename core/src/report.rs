@@ -3,6 +3,7 @@
 
 use crate::i18n::{date_fmt, fill, tr};
 use crate::plan::{FileKind, Inventory, ItemKind};
+use crate::thumb::base64;
 use crate::{hb, history, ReverifyReport, Summary, APP_NAME, APP_VERSION};
 use chrono::{DateTime, TimeZone};
 use std::fmt::Write as _;
@@ -93,20 +94,6 @@ fn mhl(s: &Summary) -> String {
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
-}
-
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    out
 }
 
 fn clock(secs: f64) -> String {
@@ -398,16 +385,4 @@ pub fn write_reverify(r: &ReverifyReport, lang: &str) -> Result<Vec<PathBuf>, St
     let p = r.folder.join(name);
     fs::write(&p, h).map_err(|e| format!("{} : {e}", p.display()))?;
     Ok(vec![p])
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn base64_matches_reference() {
-        assert_eq!(super::base64(b""), "");
-        assert_eq!(super::base64(b"f"), "Zg==");
-        assert_eq!(super::base64(b"fo"), "Zm8=");
-        assert_eq!(super::base64(b"foo"), "Zm9v");
-        assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
-    }
 }

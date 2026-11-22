@@ -70,6 +70,8 @@ button:disabled { cursor: default; }
   -webkit-app-region: drag;
 }
 .titlebar button { -webkit-app-region: no-drag; }
+/* in the app the window buttons sit over the title bar (macOS overlay title bar) */
+.in-app .titlebar { padding-left: 84px; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .brand-mark {
   width: 20px; height: 20px; border-radius: 6px;
@@ -310,6 +312,12 @@ main {
   background: var(--limestone);
 }
 .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb img:not([src]) { visibility: hidden; }
+.thumb .noimg {
+  position: absolute; inset: 0;
+  display: grid; place-items: center;
+  color: var(--faint); font-size: 12px; font-weight: 600;
+}
 .thumb .ext {
   position: absolute; right: 6px; bottom: 6px;
   height: 18px; padding: 0 6px;
@@ -451,6 +459,7 @@ main {
 }
 .sheet .row + .row { border-top: 0.5px solid var(--hair); }
 .sheet .row .k { color: var(--muted); }
+.sheet .row .k.wrap { color: var(--ink); padding: 10px 0; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .sheet .row .v { font-weight: 600; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sheet .row .v.accent { color: var(--accent-strong); }
 .sheet .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
