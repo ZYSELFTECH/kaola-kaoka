@@ -1,644 +1,644 @@
-// Bandua by Domingo Olmo Martin : interface.
-// Fonctionne dans l'app Tauri (window.__TAURI__) ou en mode démo dans un navigateur.
+// 考拉考卡 interface logic. Talks to a backend object with the same shape in the Tauri app
+// and in the browser demo (demo.js).
 "use strict";
 
-let VERSION = "0.2.0"; // remplacé au démarrage par la version de l'application (tauri.conf.json)
 const $ = (id) => document.getElementById(id);
-const store = {
-  get(k, d) { try { const v = localStorage.getItem("bandua." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem("bandua." + k, JSON.stringify(v)); } catch {} },
-};
+const VERSION = "0.1.0";
+const EM = "\u2003"; // separator between data items (no "·")
 
-// ------------------------------------------------------------------ Langue
+const api = window.__TAURI__ && typeof tauriBackend === "function" ? tauriBackend() : demoBackend();
 
-let LANG = store.get("lang", null) || ((navigator.language || "fr").slice(0, 2));
-if (!I18N[LANG]) LANG = "fr";
-const t = (k, vars) => {
-  let s = (I18N[LANG] && I18N[LANG][k]) ?? I18N.fr[k] ?? k;
-  if (vars) for (const [a, b] of Object.entries(vars)) s = s.split("{" + a + "}").join(b);
-  return s;
-};
-const num = (x) => String(x).replace(".", t("dec"));
-const fmtBytes = (b) => {
-  if (b == null) return "-";
-  const u = t("units"); let i = 0, v = b;
+// ------------------------------------------------------------------ helpers
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+function fmtBytes(b) {
+  const u = t("units");
+  let v = b;
+  let i = 0;
   while (v >= 1000 && i < u.length - 1) { v /= 1000; i++; }
-  return num(i ? v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2) : v) + " " + u[i];
+  const d = i === 0 ? 0 : v >= 100 ? 0 : 1;
+  return `${v.toFixed(d)} ${u[i]}`;
+}
+
+function fmtClock(sec) {
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = String(sec % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+}
+
+function fmtDate(iso) {
+  const d = new Date(iso);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return `${t("months", { m: d.getMonth() + 1, d: d.getDate() })} ${hm}`;
+}
+
+function sanitize(s) {
+  return String(s).trim().replace(/[\\/:*?"<>|\s]+/g, "_").replace(/^_+|_+$/g, "");
+}
+
+const store = {
+  get(k, dflt) {
+    try {
+      const v = localStorage.getItem("kaola." + k);
+      return v === null ? dflt : JSON.parse(v);
+    } catch { return dflt; }
+  },
+  set(k, v) {
+    try { localStorage.setItem("kaola." + k, JSON.stringify(v)); } catch { /* storage unavailable */ }
+  },
 };
-const fmtTime = (s) => {
-  if (!isFinite(s) || s < 0) return "-";
-  s = Math.round(s);
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
-  return h ? `${h}h${String(m).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+
+const ICON = {
+  check: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg>',
+  cross: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
+  alert: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 4.5v4.2M8 11.3v.2"/><circle cx="8" cy="8" r="6.5"/></svg>',
+  folder: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.5 1.6H13c.7 0 1.2.5 1.2 1.2v6c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z"/></svg>',
+  card: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M5 2.5h7.5L16 6v11.5H5z"/><path d="M8 2.5v3M10.5 2.5v3M13 3.5v2"/></svg>',
+  disk: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h3"/><circle cx="14" cy="12" r=".8" fill="currentColor"/></svg>',
 };
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-// Petit libellé au-dessus du pourcentage (reste juste lors d'un changement de langue)
-function ringLabel(key) {
-  const el = $("ringLbl");
-  el.dataset.i18n = key; el.textContent = t(key);
-}
+// ------------------------------------------------------------------ state
 
-function applyLang() {
-  document.documentElement.lang = LANG;
-  document.querySelectorAll("[data-i18n]").forEach((el) => (el.textContent = t(el.dataset.i18n)));
-  document.querySelectorAll("[data-i18n-ph]").forEach((el) => (el.placeholder = t(el.dataset.i18nPh)));
-  document.querySelectorAll("[data-i18n-title]").forEach((el) => (el.title = t(el.dataset.i18nTitle)));
-  document.querySelectorAll("#lang button").forEach((b) => b.classList.toggle("on", b.dataset.l === LANG));
-}
-function setLang(l) {
-  LANG = l; store.set("lang", l); applyLang();
-  // ré-afficher ce qui dépend de la langue
-  renderSource(); renderDests(); if (S.info || S.tableClips) rebuildClipStates(); else renderClipsPlaceholder();
-  if (!S.running && !S.summary) resetDashboard();
-  if (S.summary) finishTexts(S.summary);
-  setChip(S.chipCls, S.chipKey);
-  refresh();
-  if ($("modal").innerHTML) S.modalFn && S.modalFn();
-}
-
-// ------------------------------------------------------------------ Backends
-
-function tauriBackend() {
-  const { invoke } = window.__TAURI__.core;
-  const { listen } = window.__TAURI__.event;
-  return {
-    demo: false, clockScale: 1,
-    pickFolder: (kind) => invoke("pick_folder", { start: store.get(kind === "source" ? "lastSource" : "lastDest", null) }),
-    pickMhl: () => invoke("pick_mhl"),
-    scan: (path) => invoke("scan_source", { path }),
-    disk: (path) => invoke("disk_info", { path }),
-    start: (job) => invoke("start_offload", { job }),
-    cancel: () => invoke("cancel_offload"),
-    reverify: (path) => invoke("start_reverify", { path, lang: LANG }),
-    open: (path) => invoke("open_path", { path }),
-    reveal: (path) => invoke("reveal_path", { path }),
-    onEvent: (cb) => listen("offload", (e) => cb(e.payload)),
-  };
-}
-
-function demoBackend() {
-  // Cartes RED simulées : 12 clips segmentés par carte
-  const redCard = (path) => {
-    const id = (path.match(/A\d{3}/) || ["A003"])[0];
-    const files = [], clips = [];
-    for (let c = 1; c <= 12; c++) {
-      const name = `${id}_C${String(c).padStart(3, "0")}_1106${["AB", "K2", "Q7", "ZX"][c % 4]}`;
-      const segs = 1 + (c * 7) % 4, idx = [];
-      let bytes = 0;
-      for (let s = 1; s <= segs; s++) {
-        const size = s < segs ? 4_294_967_296 : 600_000_000 + ((c * 911) % 2900) * 1_000_000;
-        idx.push(files.length); files.push({ rel: `${id}_1106AB.RDM/${name}.RDC/${name}_00${s}.R3D`, size }); bytes += size;
-      }
-      idx.push(files.length); files.push({ rel: `${id}_1106AB.RDM/${name}.RDC/${name}.RMD`, size: 48_000 }); bytes += 48_000;
-      clips.push({ name, rel_path: `${id}_1106AB.RDM/${name}.RDC`, is_folder: true, brand: "Red", files: idx, bytes });
-    }
-    return { card_label: path.split("/").pop(), brand_label: "RED", files, clips,
-      total_bytes: files.reduce((a, f) => a + f.size, 0) };
-  };
-  let handler = () => {}, timer = null, cancelled = false, srcPicks = 0, destPicks = 0;
-  const destPool = ["/Volumes/SHUTTLE_01", "/Volumes/RAID_PROD", "/Volumes/BACKUP_LTO"];
-  const freeMap = { "/Volumes/SHUTTLE_01": 1_840_000_000_000, "/Volumes/RAID_PROD": 23_600_000_000_000, "/Volumes/BACKUP_LTO": 2_900_000_000_000 };
-  const hex = () => Array.from({ length: 16 }, () => "0123456789abcdef"[Math.random() * 16 | 0]).join("");
-  const SCALE = 14; // accélération de la démo
-  return {
-    demo: true, clockScale: SCALE,
-    pickFolder: async (kind) => (kind === "source" ? `/Volumes/A00${3 + srcPicks++}_RED` : destPool[destPicks++ % destPool.length]),
-    pickMhl: async () => "/Volumes/RAID_PROD/2026-11-05_1802_BLADE_RUNNER_J02_A_A002/2026-11-05_1802_BLADE_RUNNER_J02_A_A002.mhl",
-    scan: async (path) => { const c = redCard(path); return { source: path, total_files: c.files.length, ...c }; },
-    disk: async (path) => ({ path, free: freeMap[path] ?? 900_000_000_000 }),
-    // Démo : re-vérification d'un dossier RED, avec un fichier abîmé pour montrer l'alerte
-    reverify: async () => {
-      const info = redCard("/Volumes/RAID_PROD/A002"), files = info.files, total = info.total_bytes;
-      cancelled = false;
-      handler({ type: "reverify", info: { source: "/Volumes/RAID_PROD/2026-11-05_1802_BLADE_RUNNER_J02_A_A002", total_files: files.length, ...info } });
-      handler({ type: "started", total_files: files.length, total_bytes: total, work_bytes: total, folder_name: "2026-11-05_1802_BLADE_RUNNER_J02_A_A002" });
-      let i = 0, inFile = 0, done = 0, ok = 0; const errors = [], bad = 9;
-      handler({ type: "file", index: 0, rel: files[0].rel, size: files[0].size });
-      timer = setInterval(() => {
-        let budget = 1_400_000_000 * 0.08 * SCALE;
-        while (!cancelled && budget > 0 && i < files.length) {
-          const f = files[i], step = Math.min(f.size - inFile, budget);
-          inFile += step; done += step; budget -= step;
-          if (inFile >= f.size) {
-            const good = i !== bad, h = hex();
-            if (good) ok++; else { errors.push(f.rel); handler({ type: "log", level: "error", message: `${t("st_error")} ${f.rel} : ${t("demo_hash")}` }); }
-            handler({ type: "file_result", index: i, result: { rel: f.rel, size: f.size, source_hash: h, dests: [{ hash: good ? h : hex(), ok: good }], ok: good, error: good ? null : t("demo_hash"), uncached: true } });
-            i++; inFile = 0;
-            if (i < files.length) handler({ type: "file", index: i, rel: files[i].rel, size: files[i].size });
-          }
-        }
-        handler({ type: "progress", done, total, phase: "verify", file_index: Math.min(i, files.length - 1) });
-        if (cancelled || i >= files.length) {
-          clearInterval(timer);
-          handler({ type: "reverify_finished", report: { checked: i, total_files: files.length, files_ok: ok, missing: 0, mismatched: errors.length,
-            errors, extra: [], cancelled, ok: !cancelled && !errors.length, folder: "/Volumes/RAID_PROD/2026-11-05_1802_BLADE_RUNNER_J02_A_A002",
-            reports: ["/Volumes/RAID_PROD/2026-11-05_1802_BLADE_RUNNER_J02_A_A002/rapport.pdf"] } });
-        }
-      }, 80);
-    },
-    open: async () => log("info", t("demo_open")),
-    reveal: async () => log("info", t("demo_reveal")),
-    onEvent: (cb) => { handler = cb; },
-    cancel: async () => { cancelled = true; },
-    start: async (job) => {
-      const info = redCard(job.source), files = info.files;
-      const n = job.destinations.length + (job.source_reread ? 1 : 0), work = info.total_bytes * (1 + n);
-      const now = new Date(), p = (x) => String(x).padStart(2, "0");
-      const san = (s) => s.trim().replace(/[^\p{L}\p{N}_-]/gu, "_").replace(/^_+|_+$/g, "");
-      const folder = [`${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}_${p(now.getHours())}${p(now.getMinutes())}`,
-        ...[job.project, job.day, job.camera, job.card].map(san).filter(Boolean)].join("_");
-      cancelled = false;
-      handler({ type: "started", total_files: files.length, total_bytes: info.total_bytes, work_bytes: work, folder_name: folder });
-      handler({ type: "log", level: "info", message: t("log_summary", { card: info.card_label, n: files.length, size: fmtBytes(info.total_bytes), brand: "RED", d: job.destinations.length }) });
-      let i = 0, inFile = 0, done = 0;
-      const t0 = performance.now(), results = [], RATE = 1_050_000_000;
-      handler({ type: "file", index: 0, rel: files[0].rel, size: files[0].size });
-      timer = setInterval(() => {
-        if (cancelled) {
-          clearInterval(timer);
-          handler({ type: "log", level: "error", message: t("log_cancelled") });
-          handler({ type: "finished", summary: { cancelled: true, files_ok: results.length, files_failed: 0, total_files: files.length, reports: [], dest_dirs: [], avg_mb_s: 0, duration_s: 0 } });
-          return;
-        }
-        let budget = RATE * 0.08 * SCALE;
-        while (budget > 0 && i < files.length) {
-          const f = files[i], need = f.size * (1 + n) - inFile, step = Math.min(need, budget);
-          inFile += step; done += step; budget -= step;
-          if (inFile >= f.size * (1 + n)) {
-            const h = hex();
-            const r = { rel: f.rel, size: f.size, source_hash: h, dests: job.destinations.map(() => ({ hash: h, ok: true })), ok: true, error: null, uncached: true };
-            results.push(r);
-            handler({ type: "file_result", index: i, result: r });
-            i++; inFile = 0;
-            if (i < files.length) handler({ type: "file", index: i, rel: files[i].rel, size: files[i].size });
-          }
-        }
-        handler({ type: "progress", done, total: work, phase: inFile > (files[i]?.size ?? 0) ? "verify" : "copy", file_index: Math.min(i, files.length - 1) });
-        if (i >= files.length) {
-          clearInterval(timer);
-          const secs = (performance.now() - t0) / 1000 * SCALE;
-          handler({ type: "log", level: "ok", message: t("log_done", { n: files.length, s: Math.round(secs), r: Math.round(info.total_bytes / 1e6 / secs) }) });
-          handler({ type: "finished", summary: { cancelled: false, files_ok: files.length, files_failed: 0, total_files: files.length,
-            folder_name: folder, avg_mb_s: info.total_bytes / 1e6 / secs, duration_s: secs,
-            dest_dirs: job.destinations.map((d) => d + "/" + folder),
-            reports: job.destinations.map((d) => `${d}/${folder}/${folder}_rapport.pdf`) } });
-        }
-      }, 80);
-    },
-  };
-}
-
-const api = window.__TAURI__ ? tauriBackend() : demoBackend();
-const now = () => performance.now() * api.clockScale / 1000;
-
-// ------------------------------------------------------------------ État
+const DEFAULT_SETTINGS = { dup: "ask", verify: "fast", split: true };
 
 const S = {
-  source: null, info: null, dests: [], running: false, summary: null,
-  fileToClip: [], clipDone: [], clipState: [], fileSizes: [],
-  work: 0, totalBytes: 0, n: 1, completedBytes: 0, curIndex: -1, filesDone: 0, totalFiles: 0,
-  t0: 0, samples: [], chipCls: "", chipKey: "ready", srcState: "empty", srcError: "", modalFn: null,
+  cards: [],
+  cardId: null,
+  filter: "all",
+  dest: null,
+  project: store.get("project", ""),
+  settings: { ...DEFAULT_SETTINGS, ...store.get("settings", {}) },
+  verify: null,
+  phase: "idle", // idle | running | done | reverifying
+  items: new Map(), // id -> { state, frac }
+  progress: null,
+  result: null,
+  job: null,
 };
-const FIELDS = ["project", "day", "camera", "card", "operator", "notes"];
+S.verify = S.settings.verify;
 
-function init() {
-  // Version réelle de l'application (Tauri), pour l'affichage dans « À propos »
-  window.__TAURI__?.app?.getVersion?.().then((v) => { VERSION = v; S.modalFn?.(); }).catch(() => {});
-  applyLang();
-  if (api.demo) $("chip").insertAdjacentHTML("afterend", '<span class="demo" data-i18n="demo"></span>');
-  FIELDS.forEach((f) => {
-    const el = $(f);
-    if (f !== "card" && f !== "notes") el.value = store.get(f, "");
-    el.addEventListener("input", () => { if (f !== "card" && f !== "notes") store.set(f, el.value); updateName(); });
-  });
-  $("algo").value = store.get("algo", "xxh64");
-  $("algo").onchange = () => { store.set("algo", $("algo").value); refresh(); };
-  $("reread").checked = store.get("reread", true);
-  $("reread").onchange = () => store.set("reread", $("reread").checked);
-  $("src").onclick = chooseSource;
-  $("addDest").onclick = addDest;
-  $("go").onclick = () => (S.running ? cancel() : S.summary && lastOk() ? newOffload() : start());
-  // Rapport et dossier du dernier déchargement, ou de la dernière re-vérification
-  $("openPdf").onclick = () => { const r = (S.summary || S.rvReport)?.reports?.find((x) => x.endsWith(".pdf")); r && api.open(r); };
-  $("reveal").onclick = () => { const d = S.summary?.dest_dirs?.[0] || S.rvReport?.folder; d && api.reveal(d); };
-  $("reverifyBtn").onclick = reverify;
-  $("aboutBtn").onclick = () => showAbout(false);
-  document.querySelectorAll("#lang button").forEach((b) => (b.onclick = () => setLang(b.dataset.l)));
-  api.onEvent(onEvent);
-  setInterval(updateName, 15000);
-  applyLang();
-  renderSource(); renderDests(); renderClipsPlaceholder(); resetDashboard(); updateName(); refresh();
-  if (!store.get("accepted.v1", false)) showAbout(true);
+const card = () => S.cards.find((c) => c.id === S.cardId) || null;
+
+function kinds(c) {
+  const v = c.items.filter((i) => i.kind === "video");
+  const p = c.items.filter((i) => i.kind === "photo");
+  return { v, p, mixed: v.length > 0 && p.length > 0 };
 }
 
-// ------------------------------------------------------------------ À propos / avertissement
-
-const LOGO = (s) => `<svg width="${s}" height="${s}" viewBox="0 0 64 64"><defs><linearGradient id="lg2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f0a640"/><stop offset="1" stop-color="#e0663a"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="14" fill="url(#lg2)"/><circle cx="32" cy="32" r="15.5" fill="none" stroke="#111" stroke-width="5"/><path d="M24.5 32.5l5.5 5.5 9.5-11" fill="none" stroke="#111" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-
-function showAbout(firstRun) {
-  S.modalFn = () => showAbout(firstRun);
-  $("modal").innerHTML = `<div class="modal"><div class="box">
-    <h2>${LOGO(42)}<div>${firstRun ? esc(t("welcome")) : "Bandua"}<span class="vtag">v${esc(VERSION)}</span><div class="by">by Domingo Olmo Martin</div></div></h2>
-    <p style="margin-top:14px">${esc(t("about_desc"))}</p>
-    <p style="color:var(--muted)">${esc(t("about_name"))}</p>
-    <h4>${esc(t("disclaimer_title"))}</h4>
-    <div class="warn"><p>${esc(t("disclaimer_text"))}</p><p style="margin:0;color:var(--text);font-weight:600">${esc(t("disclaimer_rule"))}</p></div>
-    <h4>${esc(t("license_title"))}</h4>
-    <p>${esc(t("license_text"))}</p>
-    <p class="ver">Bandua ${VERSION} · © 2026 Domingo Olmo Martin · MIT License</p>
-    <div class="acts">
-      <div class="lang" id="mlang">${["fr", "en", "es"].map((l) => `<button data-l="${l}" class="${l === LANG ? "on" : ""}">${l.toUpperCase()}</button>`).join("")}</div>
-      <button class="${firstRun ? "go" : "sec"}" id="mclose">${esc(t(firstRun ? "accept" : "close"))}</button>
-    </div></div></div>`;
-  $("mlang").querySelectorAll("button").forEach((b) => (b.onclick = () => setLang(b.dataset.l)));
-  $("mclose").onclick = () => {
-    if (firstRun) store.set("accepted.v1", true);
-    $("modal").innerHTML = ""; S.modalFn = null;
-  };
+function selectedItems() {
+  const c = card();
+  if (!c) return [];
+  if (S.filter === "video") return c.items.filter((i) => i.kind === "video");
+  if (S.filter === "photo") return c.items.filter((i) => i.kind === "photo");
+  return c.items;
 }
 
-// ------------------------------------------------------------------ Source / destinations
-
-function renderSource() {
-  const el = $("src");
-  if (S.srcState === "loading") { el.innerHTML = `<div class="empty">${esc(t("analysing"))}</div>`; return; }
-  if (S.srcState === "error") { el.innerHTML = `<div class="empty"><b>${esc(t("read_fail"))}</b>${esc(S.srcError)}</div>`; return; }
-  if (!S.info) {
-    el.classList.remove("has");
-    el.innerHTML = `<div class="empty"><b>${esc(t("pick_card"))}</b>${esc(t("pick_card_sub"))}</div>`;
-    return;
-  }
-  const i = S.info;
-  el.classList.add("has");
-  el.innerHTML = `
-    <div><span class="brand b-${esc(i.brand_label)}">${esc(i.brand_label.toUpperCase())}</span><span class="path">${esc(S.source)}</span></div>
-    <div class="stats"><span><b>${fmtBytes(i.total_bytes)}</b></span><span><b>${i.clips.length}</b> ${esc(t("clips_word"))}</span><span><b>${i.total_files}</b> ${esc(t("files_word"))}</span></div>`;
-}
-
-async function chooseSource() {
-  if (S.running) return;
-  const p = await api.pickFolder("source");
-  if (!p) return;
-  store.set("lastSource", p);
-  if (S.summary) resetView();
-  if (S.dests.some((d) => d.path === p)) return log("error", t("already_dest"));
-  S.source = p; S.info = null; S.rvReport = null; S.srcState = "loading"; renderSource();
-  try {
-    S.info = await api.scan(p);
-    S.srcState = "ok";
-    if (!S.running) $("filesDone").textContent = `0/${S.info.total_files}`;
-  } catch (e) {
-    S.info = null; S.source = null; S.srcState = "error"; S.srcError = String(e);
-    renderSource(); refresh();
-    return;
-  }
-  // Pré-remplissage de la carte et de la caméra à partir des noms de clips (A003_C001… / A002C004…)
-  const m = S.info.clips[0]?.name.match(/^([A-Z])(\d{3})/);
-  if (m) { $("card").value = m[1] + m[2]; if (!$("camera").value) $("camera").value = m[1]; }
-  renderSource(); buildClipTable(); renderDests(); updateName(); refresh();
-}
-
-async function addDest() {
-  if (S.running) return;
-  const p = await api.pickFolder("dest");
-  if (!p) return;
-  store.set("lastDest", p);
-  if (p === S.source) return log("error", t("same_as_src"));
-  if (S.dests.some((d) => d.path === p)) return;
-  const d = { path: p, free: null };
-  S.dests.push(d);
-  renderDests();
-  try { d.free = (await api.disk(p)).free; } catch {}
-  renderDests(); refresh();
-}
-
-function renderDests() {
-  const need = S.info?.total_bytes ?? 0;
-  $("destCount").textContent = S.dests.length ? t("single_read", { n: S.dests.length }) : t("none");
-  $("dests").innerHTML = S.dests.map((d, k) => {
-    const low = d.free != null && need > d.free;
-    const pct = d.free ? Math.min(100, (need / d.free) * 100) : 0;
-    const txt = d.free == null ? t("free_unknown")
-      : t("free", { free: fmtBytes(d.free) }) + (need ? t("occupies", { p: num(pct.toFixed(pct < 1 ? 2 : 0)) }) : "") + (low ? t("low_space") : "");
-    const done = S.summary?.dest_dirs?.[k];
-    return `<div class="dest${done ? " open" : ""}" data-k="${k}"${done ? ` title="${esc(t("open_dest"))}"` : ""}><div class="n">${k + 1}</div><div>
-        <div class="path">${esc(d.path)}</div>
-        <div class="free ${low ? "low" : ""}"><span style="width:${low ? 100 : pct}%"></span></div>
-        <div class="freetxt">${esc(txt)}</div>
-      </div><button class="x" data-k="${k}" title="${esc(t("remove"))}">×</button></div>`;
-  }).join("");
-  $("dests").querySelectorAll(".x").forEach((b) => (b.onclick = (ev) => { ev.stopPropagation(); if (!S.running) { S.dests.splice(+b.dataset.k, 1); renderDests(); refresh(); } }));
-  // Après un déchargement, un clic sur une destination ouvre le dossier copié
-  $("dests").querySelectorAll(".dest.open").forEach((el) => (el.onclick = () => api.open(S.summary.dest_dirs[+el.dataset.k])));
+function neededBytes() {
+  const c = card();
+  if (!c) return 0;
+  const base = selectedItems().reduce((a, i) => a + i.bytes, 0);
+  return base + (S.filter === "all" ? c.other.bytes : 0);
 }
 
 function folderName() {
-  const d = new Date(), p = (x) => String(x).padStart(2, "0");
-  const san = (s) => s.trim().replace(/[^\p{L}\p{N}_-]/gu, "_").replace(/^_+|_+$/g, "");
-  return [`${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`,
-    ...["project", "day", "camera", "card"].map((f) => san($(f).value)).filter(Boolean)].join("_");
-}
-function updateName() { if (!S.running && !S.summary) $("fname").textContent = folderName(); }
-
-function lastOk() {
-  const s = S.summary;
-  return !!s && !s.cancelled && s.files_failed === 0 && s.files_ok === s.total_files && !(s.source_changes?.length);
+  const c = card();
+  const d = new Date();
+  const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return [date, sanitize(S.project), c ? sanitize(c.label) : ""].filter(Boolean).join("_");
 }
 
-function refresh() {
-  const need = S.info?.total_bytes ?? 0;
-  const lack = S.dests.some((d) => d.free != null && need > d.free);
-  const ready = S.info && S.dests.length && !lack;
-  $("go").disabled = !S.running && !ready && !lastOk();
-  if (!S.cancelArmed) $("go").textContent = S.running ? t("cancel") : S.summary ? t(lastOk() ? "new_offload" : "retry") : t("start");
-  $("go").classList.toggle("stop", S.running);
-  if (S.running) $("footMsg").textContent = t(S.mode === "reverify" ? "f_reverifying" : "f_running");
-  else if (S.rvReport) $("footMsg").textContent = rvMsg(S.rvReport);
-  else if (!S.summary)
-    $("footMsg").textContent = !S.info ? t("f_pick_src") : !S.dests.length ? t("f_add_dest")
-      : lack ? t("f_low") : t("f_ready", { size: fmtBytes(need), n: S.dests.length, algo: $("algo").selectedOptions[0].text.split(" ")[0] });
-}
+const busy = () => S.phase === "running" || S.phase === "reverifying";
 
-// ------------------------------------------------------------------ Tableau des clips
+// ------------------------------------------------------------------ source panel
 
-function renderClipsPlaceholder() { if (!S.info) $("clipsWrap").innerHTML = `<div class="placeholder">${esc(t("clips_here"))}</div>`; }
-
-function buildClipTable(keepStates, clips) {
-  const c = clips || (keepStates && S.tableClips) || S.info.clips;
-  S.tableClips = c;
-  if (!keepStates) {
-    S.fileToClip = [];
-    c.forEach((cl, k) => cl.files.forEach((fi) => (S.fileToClip[fi] = k)));
-    S.clipDone = c.map(() => 0); S.clipState = c.map(() => ["wait", 0]);
+function renderSource() {
+  const el = $("source");
+  const c = card();
+  const pills = S.cards.length > 1
+    ? `<div class="card-pills">${S.cards.map((x) => `<button class="card-pill${x.id === S.cardId ? " on" : ""}" data-card="${esc(x.id)}"${busy() ? " disabled" : ""}>${esc(x.label)}</button>`).join("")}</div>`
+    : "";
+  const head = `<div class="ep-head"><span class="ep-label">${t("source")}</span>${pills}<span class="spacer"></span>
+    ${c ? `<button class="btn quiet small" id="pickSource"${busy() ? " disabled" : ""}>${t("pick_folder")}</button>` : ""}</div>`;
+  if (!c) {
+    el.innerHTML = `${head}<div class="empty">${ICON.card}<span>${t("no_card")}</span>
+      <button class="btn small" id="pickSource">${t("pick_folder")}</button></div>`;
+  } else {
+    const k = kinds(c);
+    const total = c.items.reduce((a, i) => a + i.bytes, 0) + c.other.bytes;
+    const stats = [
+      k.v.length ? `<span>${t("videos")} <b class="num">${k.v.length}</b></span>` : "",
+      k.p.length ? `<span>${t("photos")} <b class="num">${k.p.length}</b></span>` : "",
+      c.other.files ? `<span>${t("others")} <b class="num">${c.other.files}</b></span>` : "",
+      `<span><b class="num">${fmtBytes(total)}</b></span>`,
+    ].join("");
+    el.innerHTML = `${head}
+      <div class="ep-title">${esc(c.label)}</div>
+      <div class="ep-meta"><span>${esc(c.brand)} ${esc(c.model)}</span><span>${esc(c.format)}</span></div>
+      <div class="ep-bottom"><div class="ep-meta">${stats}</div></div>`;
   }
-  if (!c.length) { $("clipsWrap").innerHTML = `<div class="placeholder">${esc(t("no_clips"))}</div>`; return; }
-  $("clipsWrap").innerHTML = `<table><thead><tr><th style="width:40px">#</th><th>${esc(t("th_clip"))}</th><th>${esc(t("th_type"))}</th><th style="text-align:right">${esc(t("th_files"))}</th><th style="text-align:right">${esc(t("th_size"))}</th><th style="width:170px">${esc(t("th_status"))}</th></tr></thead><tbody>
-    ${c.map((cl, k) => `<tr id="clip${k}"><td class="mono">${k + 1}</td>
-      <td class="name">${esc(cl.name)}<small>${esc(cl.rel_path)}</small></td>
-      <td class="mono">${esc(t(cl.is_folder ? "kind_folder" : "kind_file"))}</td>
-      <td class="mono" style="text-align:right">${cl.files.length}</td>
-      <td class="mono" style="text-align:right">${fmtBytes(cl.bytes)}</td>
-      <td id="cs${k}"></td></tr>`).join("")}</tbody></table>`;
-  c.forEach((_, k) => setClip(k, ...S.clipState[k]));
-  if (!keepStates) $("clipsWrap").scrollTop = 0;
-}
-function rebuildClipStates() { buildClipTable(true); }
-
-function setClip(k, state, frac = 0, label) {
-  if (state === "err" && !label) label = S.clipState[k]?.[2] || "st_error";
-  S.clipState[k] = [state, frac, label];
-  const el = $("cs" + k); if (!el) return;
-  el.innerHTML = state === "ok" ? `<span class="st ok"><span class="dot"></span>${esc(t("st_verified"))}</span>`
-    : state === "err" ? `<span class="st err"><span class="dot"></span>${esc(t(label))}</span>`
-    : state === "run" ? `<span class="st run"><span class="dot"></span>${Math.round(frac * 100)} %</span><span class="mini"><span style="width:${frac * 100}%"></span></span>`
-    : `<span class="st wait"><span class="dot"></span>${esc(t("pending"))}</span>`;
-  $("clip" + k).classList.toggle("active", state === "run");
+  el.querySelectorAll("[data-card]").forEach((b) => (b.onclick = () => selectCard(b.dataset.card)));
+  const pick = $("pickSource");
+  if (pick) pick.onclick = pickSource;
 }
 
-// ------------------------------------------------------------------ Déchargement
-
-function resetDashboard() {
-  $("pct").textContent = "0"; $("phase").textContent = t("waiting"); ringLabel("ring_label");
-  $("ringArc").style.strokeDashoffset = 414.69; $("ringArc").style.stroke = "var(--accent)";
-  ["speed", "eta", "elapsed"].forEach((id) => ($(id).textContent = "-"));
-  $("filesDone").textContent = S.info ? `0/${S.info.total_files}` : "-";
-  ["barCopy", "barVerify"].forEach((id) => ($(id).style.width = "0"));
-  ["pCopy", "pVerify"].forEach((id) => ($(id).textContent = "0 %"));
-  $("cur").textContent = t("no_offload");
+async function pickSource() {
+  const c = await api.pickSource();
+  if (!c) return;
+  if (!S.cards.some((x) => x.id === c.id)) S.cards.push(c);
+  selectCard(c.id);
 }
 
-// Remet l'écran à zéro pour la carte suivante (destinations et identification conservées)
-function resetView() {
-  S.summary = null; S.info = null; S.source = null; S.srcState = "empty"; S.tableClips = null; S.rvReport = null;
-  $("banner").innerHTML = "";
-  ["openPdf", "reveal"].forEach((b) => $(b).classList.add("hide"));
-  $("card").value = ""; $("notes").value = "";
-  renderSource(); renderClipsPlaceholder(); resetDashboard();
-  setChip("", "ready");
-  updateName(); renderDests(); refresh();
+function selectCard(id) {
+  if (busy()) return;
+  S.cardId = id;
+  S.filter = "all";
+  resetRun();
+  renderAll();
 }
 
-async function newOffload() {
-  log("info", t("new_log"));
-  resetView();
-  await chooseSource();
+// ------------------------------------------------------------------ destination panel
+
+function renderDest() {
+  const el = $("dest");
+  const d = S.dest;
+  const head = `<div class="ep-head"><span class="ep-label">${t("dest")}</span><span class="spacer"></span>
+    ${d ? `<button class="btn quiet small" id="pickDest"${busy() ? " disabled" : ""}>${t("change")}</button>` : ""}</div>`;
+  if (!d) {
+    el.innerHTML = `${head}<div class="empty">${ICON.disk}<span>${t("no_dest")}</span>
+      <button class="btn small" id="pickDest">${t("pick_dest")}</button></div>`;
+  } else {
+    const need = card() && S.phase === "idle" ? neededBytes() : 0;
+    const short = need > d.free;
+    const usedPct = ((d.total - d.free) / d.total) * 100;
+    const needPct = Math.min((need / d.total) * 100, 100 - usedPct);
+    el.innerHTML = `${head}
+      <div class="ep-title medium">${esc(d.volume)}</div>
+      <div class="ep-path"><span>${esc(d.path)}</span></div>
+      <div class="ep-bottom">
+        <div class="space">
+          <div class="space-row${short ? " short" : ""}">
+            <span>${short ? t("short", { gap: fmtBytes(need - d.free) }) : need ? t("need", { need: fmtBytes(need) }) : ""}</span>
+            <span>${t("free", { free: `<b class="num">${fmtBytes(d.free)}</b>` })}</span>
+          </div>
+          <div class="meter"><i class="used"></i><i class="need${short ? " short" : ""}"></i></div>
+        </div>
+      </div>
+      ${card() ? `<div><span class="folder-chip">${ICON.folder}<span class="mono" id="folderName"></span></span></div>` : ""}`;
+    el.querySelector(".meter .used").style.width = `${usedPct}%`;
+    el.querySelector(".meter .need").style.width = `${needPct}%`;
+    updateFolderName();
+  }
+  $("pickDest").onclick = async () => {
+    const nd = await api.pickDest();
+    if (nd) {
+      S.dest = nd;
+      renderDest();
+      renderDock();
+    }
+  };
+}
+
+function updateFolderName() {
+  const el = $("folderName");
+  if (!el) return;
+  el.textContent = S.result?.folder || S.progress?.folder || (card() ? folderName() : "");
+}
+
+// ------------------------------------------------------------------ clip grid
+
+function tileHTML(it) {
+  const st = S.items.get(it.id);
+  const state = st ? st.state : busy() || S.phase === "done" ? "waiting" : "";
+  const badge = {
+    copying: `<span class="badge copying">${t("st_copying")}</span>`,
+    verifying: `<span class="badge verifying">${t("st_verifying")}</span>`,
+    done: `<span class="badge done">${ICON.check}${t("st_done")}</span>`,
+    error: `<span class="badge error">${ICON.cross}${t("st_error")}</span>`,
+    skipped: `<span class="badge skipped">${t("st_skipped")}</span>`,
+  }[state] || "";
+  const bar = state === "copying" || state === "verifying" ? '<span class="bar"><i></i></span>' : "";
+  const over = it.kind === "video"
+    ? `<span class="dur num">${fmtClock(it.duration)}</span><span class="ext">${esc(it.ext)}</span>`
+    : "";
+  const meta = it.kind === "video" ? `${esc(it.res)}${EM}${esc(it.fps)}` : esc(it.ext);
+  return `<div class="tile ${state}" data-id="${esc(it.id)}">
+    <div class="thumb"><img src="${esc(it.thumb)}" alt="" loading="lazy" draggable="false">${over}${badge}${bar}</div>
+    <div class="tile-name">${esc(it.name)}</div>
+    <div class="tile-meta"><span>${meta}</span><span class="num">${fmtBytes(it.bytes)}</span></div>
+  </div>`;
+}
+
+function renderClips() {
+  const c = card();
+  const head = $("clipsHead");
+  const grid = $("grid");
+  if (!c) {
+    head.innerHTML = `<span class="title">${t("clips")}</span>`;
+    grid.innerHTML = "";
+    return;
+  }
+  const k = kinds(c);
+  const sel = selectedItems();
+  const bytes = sel.reduce((a, i) => a + i.bytes, 0);
+  const title = k.mixed
+    ? `<div class="seg" id="filter">
+        <button data-f="all" class="${S.filter === "all" ? "on" : ""}"${busy() ? " disabled" : ""}>${t("all")}<span class="count num">${c.items.length}</span></button>
+        <button data-f="video" class="${S.filter === "video" ? "on" : ""}"${busy() ? " disabled" : ""}>${t("only_video")}<span class="count num">${k.v.length}</span></button>
+        <button data-f="photo" class="${S.filter === "photo" ? "on" : ""}"${busy() ? " disabled" : ""}>${t("only_photo")}<span class="count num">${k.p.length}</span></button>
+      </div>`
+    : `<span class="title">${k.p.length ? t("photos") : t("videos")} <span class="num">${c.items.length}</span></span>`;
+  head.innerHTML = `${title}<span class="spacer"></span><span class="sum num">${t("n_items", { n: sel.length })}${EM}${fmtBytes(bytes)}</span>`;
+  head.querySelectorAll("[data-f]").forEach((b) => (b.onclick = () => {
+    S.filter = b.dataset.f;
+    renderClips();
+    renderDest();
+    renderDock();
+  }));
+  grid.innerHTML = sel.length ? sel.map(tileHTML).join("") : `<div class="grid-empty">—</div>`;
+}
+
+function updateTile(id) {
+  const c = card();
+  const it = c && c.items.find((x) => x.id === id);
+  const old = it && document.querySelector(`.tile[data-id="${CSS.escape(id)}"]`);
+  if (!old) return;
+  const st = S.items.get(id);
+  const sameState = old.classList.contains(st.state);
+  if (sameState && (st.state === "copying" || st.state === "verifying")) {
+    const bar = old.querySelector(".bar i");
+    if (bar) bar.style.width = `${Math.round((st.frac || 0) * 100)}%`;
+    return;
+  }
+  old.outerHTML = tileHTML(it);
+  if (st.state === "copying") {
+    const fresh = document.querySelector(`.tile[data-id="${CSS.escape(id)}"]`);
+    fresh?.scrollIntoView({ block: "nearest" });
+  }
+}
+
+// ------------------------------------------------------------------ dock
+
+function renderDock() {
+  const el = $("dock");
+  const c = card();
+
+  if (S.phase === "idle") {
+    const sel = selectedItems();
+    const need = neededBytes();
+    const short = S.dest && need > S.dest.free;
+    const ready = c && S.dest && sel.length && !short;
+    el.innerHTML = `
+      <input class="field" id="project" placeholder="${t("project_ph")}" value="${esc(S.project)}" spellcheck="false">
+      <div class="group"><span class="dock-label">${t("verify")}</span>
+        <div class="seg" id="verifySeg">
+          <button data-v="fast" class="${S.verify === "fast" ? "on" : ""}">${t("fast")}</button>
+          <button data-v="full" class="${S.verify === "full" ? "on" : ""}">${t("full")}</button>
+        </div></div>
+      <span class="spacer"></span>
+      ${c ? `<span class="stat num"><b>${t("n_items", { n: sel.length })}</b>${EM}${fmtBytes(need)}</span>` : ""}
+      <button class="btn primary" id="go"${ready ? "" : " disabled"}>${t("start")}</button>`;
+    const p = $("project");
+    p.oninput = () => {
+      S.project = p.value;
+      store.set("project", S.project);
+      updateFolderName();
+    };
+    el.querySelectorAll("[data-v]").forEach((b) => (b.onclick = () => {
+      S.verify = b.dataset.v;
+      renderDock();
+    }));
+    $("go").onclick = start;
+    return;
+  }
+
+  if (busy()) {
+    const verify = S.phase === "reverifying";
+    el.innerHTML = `
+      <div class="progress" id="bar"><i></i></div>
+      <span class="phase" id="phaseLbl"><span class="dot"></span><span id="phaseTxt"></span></span>
+      <span class="details num"><span id="pCount"></span><span id="pRate"></span><span id="pLeft"></span></span>
+      <span class="spacer"></span>
+      <button class="btn" id="cancel">${t("cancel")}</button>`;
+    $("cancel").onclick = confirmCancel;
+    if (verify) $("bar").classList.add("verify");
+    updateProgress();
+    return;
+  }
+
+  // done
+  const r = S.result;
+  let head;
+  let buttons;
+  if (r.kind === "reverify") {
+    head = r.ok
+      ? `<span class="result ok">${ICON.check}${t("reverify_ok")}</span>`
+      : `<span class="result bad">${ICON.alert}${t("reverify_err", { n: r.bad })}</span>`;
+    buttons = `<button class="btn" id="reveal">${t("reveal")}</button>
+      <button class="btn primary" id="next">${t("next_card")}</button>`;
+  } else if (r.status === "cancelled") {
+    head = `<span class="result warn">${t("done_cancel")}</span>`;
+    buttons = `<button class="btn primary" id="next">${t("next_card")}</button>`;
+  } else if (r.status === "error") {
+    head = `<span class="result bad">${ICON.alert}${t("done_err", { n: r.failed })}</span>`;
+    buttons = `<button class="btn" id="reveal">${t("reveal")}</button>
+      <button class="btn primary" id="retry">${t("retry_failed")}</button>`;
+  } else {
+    head = `<span class="result ok">${ICON.check}${t("done_ok")}</span>`;
+    buttons = `<button class="btn" id="reveal">${t("reveal")}</button>
+      ${r.level === "fast" && r.copied ? `<button class="btn" id="reverify">${t("reverify")}</button>` : ""}
+      <button class="btn primary" id="next">${t("next_card")}</button>`;
+  }
+  const parts = [];
+  if (r.kind === "reverify") parts.push(t("n_items", { n: r.checked }));
+  else {
+    parts.push(t("copied_n", { n: `<b>${r.copied}</b>` }));
+    if (r.skipped) parts.push(t("skipped_n", { n: `<b>${r.skipped}</b>` }));
+    if (r.bytes) parts.push(fmtBytes(r.bytes));
+  }
+  if (r.seconds) parts.push(t("elapsed", { t: fmtClock(r.seconds) }));
+  if (r.kind !== "reverify" && r.status === "ok") parts.push(r.level === "full" ? t("level_full") : t("level_fast"));
+  if (r.kind === "reverify" && r.ok) parts.push(t("level_full"));
+  el.innerHTML = `${head}<span class="details num">${parts.map((p) => `<span>${p}</span>`).join("")}</span>
+    <span class="spacer"></span>${buttons}`;
+  const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
+  on("reveal", () => api.reveal(`${S.dest.path}/${r.folder}`));
+  on("next", nextCard);
+  on("retry", retryFailed);
+  on("reverify", reverify);
+}
+
+function updateProgress() {
+  const p = S.progress;
+  if (!p || !busy()) return;
+  const bar = document.querySelector("#bar i");
+  if (bar) bar.style.width = `${p.total ? (p.done / p.total) * 100 : 0}%`;
+  const verifying = p.phase === "verify";
+  $("bar")?.classList.toggle("verify", verifying);
+  $("phaseLbl")?.classList.toggle("verify", verifying);
+  const txt = S.phase === "reverifying" ? t("reverifying") : verifying ? t("verifying") : t("copying");
+  const set = (id, v) => { const e = $(id); if (e) e.textContent = v; };
+  set("phaseTxt", txt);
+  set("pCount", p.count ? t("count", { n: p.index || 0, total: p.count }) : t("preparing"));
+  set("pRate", p.rate ? t("speed", { v: fmtBytes(p.rate) }) : "");
+  const left = p.rate && p.total > p.done ? (p.total - p.done) / p.rate : 0;
+  set("pLeft", left > 0.5 ? t("left", { t: fmtClock(left) }) : "");
+}
+
+// ------------------------------------------------------------------ flows
+
+function resetRun() {
+  S.phase = "idle";
+  S.items = new Map();
+  S.progress = null;
+  S.result = null;
+  S.job = null;
+}
+
+function nextCard() {
+  resetRun();
+  S.verify = S.settings.verify;
+  renderAll();
 }
 
 async function start() {
-  if (!S.info || !S.dests.length) return;
+  const c = card();
+  if (!c || !S.dest) return;
   const job = {
-    source: S.source, destinations: S.dests.map((d) => d.path), algo: $("algo").value, lang: LANG,
-    source_reread: $("reread").checked,
-    ...Object.fromEntries(FIELDS.map((f) => [f, $(f).value.trim()])),
+    card_id: c.id,
+    items: selectedItems().map((i) => i.id),
+    include_other: S.filter === "all",
+    dest: S.dest.path,
+    project: S.project,
+    folder_name: folderName(),
+    verify: S.verify,
+    split: S.settings.split,
+    skip: [],
+    append_to: null,
   };
-  S.summary = null; S.rvReport = null; $("banner").innerHTML = ""; renderDests();
-  ["openPdf", "reveal"].forEach((b) => $(b).classList.add("hide"));
-  buildClipTable();
-  resetDashboard();
-  $("log").innerHTML = "";
-  S.reread = job.source_reread; S.nDest = job.destinations.length;
-  S.running = true; refresh(); setChip("run", "chip_copy");
-  try { await api.start(job); } catch (e) { S.running = false; refresh(); setChip("err", "chip_error"); log("fatal", String(e)); }
-}
-
-// Double clic pour annuler (pas de boîte de dialogue bloquante)
-function cancel() {
-  if (S.cancelArmed && Date.now() - S.cancelArmed < 3000) { api.cancel(); S.cancelArmed = 0; $("go").textContent = t("cancelling"); return; }
-  S.cancelArmed = Date.now();
-  $("go").textContent = t("confirm_cancel");
-  setTimeout(() => { if (S.cancelArmed && Date.now() - S.cancelArmed >= 2900) { S.cancelArmed = 0; refresh(); } }, 3000);
-}
-
-function onEvent(e) {
-  switch (e.type) {
-    case "reverify":
-      S.rvInfo = e.info; buildClipTable(false, e.info.clips);
-      break;
-    case "reverify_finished": finishReverify(e.report); break;
-    case "started":
-      Object.assign(S, { work: e.work_bytes, totalBytes: e.total_bytes, totalFiles: e.total_files, n: e.work_bytes / e.total_bytes - 1 || 1,
-        completedBytes: 0, filesDone: 0, t0: now(), samples: [] });
-      S.fileSizes = [];
-      if (S.mode === "reverify") S.n = 0; else $("fname").textContent = e.folder_name;
-      $("filesDone").textContent = `0/${e.total_files}`;
-      break;
-    case "file": {
-      S.curIndex = e.index; S.fileSizes[e.index] = e.size;
-      $("cur").innerHTML = `<b>${esc(e.rel.split("/").pop())}</b>  ${esc(e.rel)}`;
-      const k = S.fileToClip[e.index];
-      if (k != null && S.clipState[k][0] === "wait") setClip(k, "run", 0);
-      if (k != null) $("clip" + k)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-      break;
-    }
-    case "progress": progress(e); break;
-    case "file_result": {
-      const r = e.result; S.filesDone++;
-      S.completedBytes += r.size * (1 + S.n);
-      const k = S.fileToClip[e.index];
-      if (k != null) {
-        if (!r.ok) setClip(k, "err", 0, S.mode === "reverify" ? (r.dests.length ? "st_mismatch" : "st_missing") : "st_error");
-        S.clipDone[k] += r.size;
-        const cl = S.tableClips[k];
-        if (S.clipState[k][0] !== "err") setClip(k, cl.files.every((fi) => fi <= e.index) ? "ok" : "run", S.clipDone[k] / cl.bytes);
+  const dup = await api.checkDuplicates(job);
+  if (dup && dup.dup.length) {
+    if (S.settings.dup === "skip") {
+      job.skip = dup.dup;
+      job.append_to = dup.folder;
+    } else {
+      const choice = await askDuplicate(dup);
+      if (choice === "cancel") return;
+      if (choice === "skip") {
+        job.skip = dup.dup;
+        job.append_to = dup.folder;
       }
-      $("filesDone").textContent = `${S.filesDone}/${S.totalFiles}`;
+    }
+  }
+  run(job);
+}
+
+function run(job, { keepItems = false } = {}) {
+  S.job = job;
+  S.phase = "running";
+  if (!keepItems) S.items = new Map();
+  S.progress = { done: 0, total: 0, folder: job.append_to || job.folder_name };
+  S.result = null;
+  renderAll();
+  api.start(job);
+}
+
+function retryFailed() {
+  const r = S.result;
+  // Retry only the failed clips, into the same folder; clips that already finished keep their state.
+  for (const id of r.failed_ids) S.items.delete(id);
+  const all = S.job.items;
+  const job = { ...S.job, items: r.failed_ids, skip: [], append_to: r.folder };
+  run(job, { keepItems: true });
+  S.job = { ...job, items: all }; // later actions (补校验) cover the whole card, not only the retried clips
+}
+
+function reverify() {
+  const r = S.result;
+  const ids = S.job.items.filter((id) => S.items.get(id)?.state === "done");
+  S.phase = "reverifying";
+  S.items = new Map();
+  S.progress = { done: 0, total: 0, folder: r.folder };
+  S.reverifyOf = r;
+  renderAll();
+  api.reverify({ card_id: S.job.card_id, dest: S.job.dest, folder: r.folder, items: ids });
+}
+
+api.onEvent((e) => {
+  switch (e.type) {
+    case "started":
+    case "reverify_started":
+      S.progress = { ...S.progress, total_bytes: e.total_bytes, count: e.total_items, folder: e.folder, done: 0, total: 0 };
+      updateFolderName();
+      break;
+    case "item": {
+      const prev = S.items.get(e.id);
+      S.items.set(e.id, { state: e.state, frac: e.frac ?? prev?.frac ?? 0 });
+      updateTile(e.id);
+      const kept = $("cancelDone"); // live count while the cancel dialog is open
+      if (kept && e.state === "done") {
+        kept.textContent = t("n_items", { n: [...S.items.values()].filter((s) => s.state === "done").length });
+      }
       break;
     }
-    case "log": log(e.level, e.message);
-      if (e.level === "fatal") { S.running = false; S.mode = null; refresh(); setChip("err", "chip_error"); }
+    case "progress":
+      S.progress = {
+        ...S.progress,
+        done: e.done,
+        total: e.total,
+        phase: e.phase,
+        index: e.index,
+        count: e.count,
+        rate: e.rate,
+      };
+      updateProgress();
       break;
-    case "finished": finish(e.summary); break;
+    case "finished":
+      S.phase = "done";
+      S.result = { kind: "copy", ...e, folder: e.folder || S.progress?.folder };
+      // A cancelled run keeps the tiles that finished; the rest go back to plain.
+      if (e.status === "cancelled") {
+        for (const [id, st] of S.items) if (st.state === "copying" || st.state === "verifying") S.items.delete(id);
+      }
+      renderAll();
+      break;
+    case "reverify_finished":
+      S.phase = "done";
+      S.result = { kind: "reverify", ...e, level: "full" };
+      renderAll();
+      break;
   }
-}
+});
 
-function progress(e) {
-  if (S.mode === "reverify") return progressReverify(e);
-  const tt = now();
-  S.samples.push([tt, e.done]);
-  while (S.samples.length > 2 && tt - S.samples[0][0] > 3) S.samples.shift();
-  const [t1, d1] = S.samples[0];
-  const rate = tt > t1 ? (e.done - d1) / (tt - t1) : 0;
-  // Répartition copie / vérification
-  const size = S.fileSizes[S.curIndex] || 0;
-  const inFile = Math.max(0, e.done - S.completedBytes);
-  const copyBytes = S.completedBytes / (1 + S.n) + Math.min(inFile, size);
-  const verBytes = S.completedBytes / (1 + S.n) * S.n + Math.max(0, inFile - size);
-  const pc = S.totalBytes ? copyBytes / S.totalBytes : 0, pv = S.totalBytes ? verBytes / (S.totalBytes * S.n) : 0;
-  $("barCopy").style.width = pc * 100 + "%"; $("pCopy").textContent = Math.floor(pc * 100) + " %";
-  $("barVerify").style.width = pv * 100 + "%"; $("pVerify").textContent = Math.floor(pv * 100) + " %";
-  // Le cercle montre la part de la carte déjà copiée : c'est le même chiffre que la barre orange
-  const pr = Math.min(1, pc);
-  $("pct").textContent = Math.floor(pr * 100);
-  $("ringArc").style.strokeDashoffset = 414.69 * (1 - pr);
-  const verifying = inFile > size;
-  const rereading = S.reread && inFile > size * (1 + S.nDest);
-  // Copie terminée mais vérification en cours : on le dit clairement, la carte ne doit pas être retirée
-  if (pc >= 1) { ringLabel("ring_verifying"); $("phase").textContent = t("ph_wait"); }
-  else $("phase").textContent = t(rereading ? "ph_source" : verifying ? "ph_verify" : "ph_copy");
-  setChip("run", verifying ? "chip_verify" : "chip_copy");
-  $("speed").innerHTML = rate ? `${Math.round(rate / 1e6)}<small style="font-size:11px;color:var(--muted)"> ${esc(t("mbs"))}</small>` : "-";
-  $("eta").textContent = rate ? fmtTime((e.total - e.done) / rate) : "-";
-  $("elapsed").textContent = fmtTime(tt - S.t0);
-  const k = S.fileToClip[S.curIndex];
-  if (k != null && S.clipState[k][0] === "run") {
-    const cl = S.tableClips[k];
-    setClip(k, "run", Math.min(1, (S.clipDone[k] + Math.min(inFile / (1 + S.n), size)) / cl.bytes));
+api.onCardsChanged(async (what) => {
+  if (what === "space") {
+    S.dest = await api.defaultDest();
+    renderDest();
+    renderDock();
+    return;
   }
+  if (busy()) return;
+  S.cards = await api.listCards();
+  if (!S.cards.some((c) => c.id === S.cardId)) S.cardId = S.cards[0]?.id ?? null;
+  S.filter = "all";
+  resetRun();
+  renderAll();
+});
+
+// ------------------------------------------------------------------ sheets
+
+function sheet(html, { wide = false, onClose } = {}) {
+  const layer = $("layer");
+  layer.innerHTML = `<div class="scrim"><div class="sheet${wide ? " wide" : ""}" role="dialog" aria-modal="true">${html}</div></div>`;
+  const close = (v) => {
+    layer.innerHTML = "";
+    document.removeEventListener("keydown", key);
+    onClose?.(v);
+  };
+  const key = (ev) => {
+    if (ev.key === "Escape") close("cancel");
+  };
+  document.addEventListener("keydown", key);
+  layer.querySelector(".scrim").addEventListener("mousedown", (ev) => {
+    if (ev.target.classList.contains("scrim")) close("cancel");
+  });
+  return { root: layer.querySelector(".sheet"), close };
 }
 
-// Re-vérification : la copie est déjà faite (barre orange pleine), seule la vérification avance
-function progressReverify(e) {
-  const tt = now();
-  S.samples.push([tt, e.done]);
-  while (S.samples.length > 2 && tt - S.samples[0][0] > 3) S.samples.shift();
-  const [t1, d1] = S.samples[0];
-  const rate = tt > t1 ? (e.done - d1) / (tt - t1) : 0;
-  const pv = e.total ? Math.min(1, e.done / e.total) : 0;
-  $("barCopy").style.width = "100%"; $("pCopy").textContent = "100 %";
-  $("barVerify").style.width = pv * 100 + "%"; $("pVerify").textContent = Math.floor(pv * 100) + " %";
-  $("pct").textContent = Math.floor(pv * 100);
-  $("ringArc").style.strokeDashoffset = 414.69 * (1 - pv);
-  ringLabel("ring_label_rv"); $("phase").textContent = t("ph_source");
-  $("speed").innerHTML = rate ? `${Math.round(rate / 1e6)}<small style="font-size:11px;color:var(--muted)"> ${esc(t("mbs"))}</small>` : "-";
-  $("eta").textContent = rate ? fmtTime((e.total - e.done) / rate) : "-";
-  $("elapsed").textContent = fmtTime(tt - S.t0);
-  const k = S.fileToClip[S.curIndex];
-  if (k != null && S.clipState[k][0] === "run") {
-    const inFile = Math.max(0, e.done - S.completedBytes);
-    setClip(k, "run", Math.min(1, (S.clipDone[k] + Math.min(inFile, S.fileSizes[S.curIndex] || 0)) / S.tableClips[k].bytes));
-  }
+function askDuplicate(dup) {
+  return new Promise((resolve) => {
+    const none = dup.fresh.length === 0;
+    const { root, close } = sheet(`
+      <h2>${t("dup_title")}</h2>
+      <div class="rows">
+        <div class="row"><span class="k">${t("dup_when")}</span><span class="v num">${esc(fmtDate(dup.date))}</span></div>
+        <div class="row"><span class="k">${t("dup_where")}</span><span class="v mono">${esc(dup.folder)}</span></div>
+        <div class="row"><span class="k">${t("dup_exist")}</span><span class="v num">${t("n_items", { n: dup.dup.length })}</span></div>
+        <div class="row"><span class="k">${t("dup_new")}</span><span class="v num accent">${none ? t("dup_none_new") : t("n_items", { n: dup.fresh.length })}</span></div>
+      </div>
+      <div class="actions">
+        <button class="btn quiet left" data-a="cancel">${t("cancel")}</button>
+        <button class="btn${none ? " primary" : ""}" data-a="all">${t("dup_all")}</button>
+        ${none ? "" : `<button class="btn primary" data-a="skip">${t("dup_skip")}</button>`}
+      </div>`, { wide: true, onClose: resolve });
+    root.querySelectorAll("[data-a]").forEach((b) => (b.onclick = () => close(b.dataset.a)));
+    root.querySelector(".btn.primary")?.focus();
+  });
 }
 
-function finishTexts(sum) {
-  const ok = lastOk();
-  $("phase").textContent = t(ok ? "ph_verified" : sum.cancelled ? "ph_cancelled" : "ph_errors");
-  ringLabel(ok ? "ring_done" : "ring_label");
-  $("cur").innerHTML = ok ? `<b>${esc(sum.folder_name)}</b>  ${esc(t("cur_done"))}` : "";
-  $("footMsg").textContent = ok ? t("done_msg", { n: sum.files_ok, d: sum.dest_dirs.length, r: Math.round(sum.avg_mb_s) })
-    : sum.cancelled ? t("cancelled_msg") : sum.files_failed ? t("errors_msg", { n: sum.files_failed }) : t("src_changed_msg");
+function confirmCancel() {
+  const done = [...S.items.values()].filter((s) => s.state === "done").length;
+  const { root, close } = sheet(`
+    <h2>${t("cancel_title")}</h2>
+    <div class="rows"><div class="row"><span class="k">${t("cancel_kept")}</span><span class="v num" id="cancelDone">${t("n_items", { n: done })}</span></div></div>
+    <div class="actions">
+      <button class="btn" data-a="keep">${t("keep_going")}</button>
+      <button class="btn danger" data-a="stop">${t("stop")}</button>
+    </div>`);
+  root.querySelector('[data-a="keep"]').onclick = () => close("keep");
+  root.querySelector('[data-a="stop"]').onclick = () => {
+    close("stop");
+    api.cancel();
+  };
+  root.querySelector('[data-a="keep"]').focus();
 }
 
-function finish(sum) {
-  S.running = false; S.cancelArmed = 0; S.summary = sum; refresh();
-  renderDests();
-  const ok = lastOk();
-  setChip(ok ? "ok" : "err", ok ? "chip_verified" : sum.cancelled ? "chip_cancelled" : "chip_errors");
-  $("ringArc").style.stroke = ok ? "var(--ok)" : "var(--err)";
-  if (ok) { $("pct").textContent = "100"; $("ringArc").style.strokeDashoffset = 0; }
-  finishTexts(sum);
-  if (sum.reports?.length) ["openPdf", "reveal"].forEach((b) => $(b).classList.remove("hide"));
-  $("banner").innerHTML = `<div class="banner ${ok ? "ok" : "err"}">${esc(t(ok ? "banner_ok" : sum.cancelled ? "banner_cancel" : "banner_err"))}
-    <span>${esc(t(ok ? "banner_ok_sub" : "banner_err_sub"))}</span></div>`;
-  setTimeout(() => ($("banner").innerHTML = ""), 9000);
-  try { new Audio("data:audio/wav;base64," + chime(ok)).play().catch(() => {}); } catch {}
+function openSettings() {
+  const seg = (key, choices) => `<div class="seg" data-key="${key}">${choices
+    .map(([v, label]) => `<button data-v="${v}" class="${String(S.settings[key]) === v ? "on" : ""}">${label}</button>`)
+    .join("")}</div>`;
+  const { root, close } = sheet(`
+    <h2>${t("settings")}</h2>
+    <div class="rows">
+      <div class="row"><span class="k">${t("set_dup")}</span>${seg("dup", [["ask", t("set_dup_ask")], ["skip", t("set_dup_skip")]])}</div>
+      <div class="row"><span class="k">${t("set_verify")}</span>${seg("verify", [["fast", t("fast")], ["full", t("full")]])}</div>
+      <div class="row"><span class="k">${t("set_split")}</span>${seg("split", [["true", t("set_split_on")], ["false", t("set_split_off")]])}</div>
+    </div>
+    <div class="section-label">${t("about")}</div>
+    <div class="rows">
+      <div class="row"><span class="k">${t("app")}</span><span class="v num">${t("version", { v: VERSION })}</span></div>
+      <div class="row"><span class="k">Bandua</span><span class="v">Domingo Olmo Martin${EM}MIT</span></div>
+    </div>
+    <div class="actions">
+      <button class="btn quiet left" data-a="license">${t("license")}</button>
+      <button class="btn primary" data-a="close">${t("close")}</button>
+    </div>`);
+  root.querySelectorAll(".seg[data-key]").forEach((g) => {
+    g.querySelectorAll("button").forEach((b) => (b.onclick = () => {
+      const key = g.dataset.key;
+      const raw = b.dataset.v;
+      S.settings[key] = key === "split" ? raw === "true" : raw;
+      store.set("settings", S.settings);
+      g.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      if (key === "verify" && S.phase === "idle") {
+        S.verify = raw;
+        renderDock();
+      }
+    }));
+  });
+  root.querySelector('[data-a="license"]').onclick = () => api.openLicense();
+  root.querySelector('[data-a="close"]').onclick = () => close();
 }
 
-async function reverify() {
-  if (S.running) return;
-  const p = await api.pickMhl();
-  if (!p) return;
-  S.mode = "reverify"; S.summary = null; S.rvReport = null; $("banner").innerHTML = "";
-  ["openPdf", "reveal"].forEach((b) => $(b).classList.add("hide"));
-  resetDashboard(); $("log").innerHTML = "";
-  if (api.demo) log("info", t("reverify_start", { p }));
-  S.running = true; refresh(); setChip("run", "chip_reverify");
-  try { await api.reverify(p); }
-  catch (e) { S.running = false; S.mode = null; refresh(); setChip("err", "chip_error"); log("fatal", String(e)); }
+// ------------------------------------------------------------------ boot
+
+function renderAll() {
+  renderSource();
+  renderDest();
+  renderClips();
+  renderDock();
 }
 
-function rvMsg(r) {
-  const extra = r.extra?.length ? " " + t("rv_extra", { n: r.extra.length }) : "";
-  return (r.ok ? t("rv_ok_msg", { n: r.files_ok }) : r.cancelled ? t("rv_cancel_msg") : t("rv_err_msg", { n: r.errors.length })) + extra;
-}
-
-// Fin de re-vérification : même présentation qu'un déchargement (cercle, bandeau, son)
-function finishReverify(r) {
-  S.running = false; S.mode = null; S.cancelArmed = 0; refresh();
-  const ok = r.ok;
-  setChip(ok ? "ok" : "err", ok ? "chip_verified" : r.cancelled ? "chip_cancelled" : "chip_errors");
-  $("ringArc").style.stroke = ok ? "var(--ok)" : "var(--err)";
-  if (ok) { $("pct").textContent = "100"; $("ringArc").style.strokeDashoffset = 0; }
-  ringLabel(r.cancelled ? "ring_label_rv" : "ring_done");
-  $("phase").textContent = t(ok ? "ph_verified" : r.cancelled ? "ph_cancelled" : "ph_errors");
-  $("cur").textContent = "";
-  S.rvReport = r; $("footMsg").textContent = rvMsg(r);
-  if (r.reports?.length) ["openPdf", "reveal"].forEach((b) => $(b).classList.remove("hide"));
-  // Amène le premier clip en erreur à l'écran
-  const bad = S.clipState.findIndex((st) => st[0] === "err");
-  if (bad >= 0) $("clip" + bad)?.scrollIntoView({ block: "center", behavior: "smooth" });
-  $("banner").innerHTML = `<div class="banner ${ok ? "ok" : "err"}">${esc(t(ok ? "rv_banner_ok" : r.cancelled ? "banner_cancel" : "banner_err"))}
-    <span>${esc(ok ? t("rv_banner_ok_sub") : r.cancelled ? "" : t("rv_banner_err_sub", { m: r.missing, d: r.mismatched }))}</span></div>`;
-  setTimeout(() => ($("banner").innerHTML = ""), 9000);
-  try { new Audio("data:audio/wav;base64," + chime(ok)).play().catch(() => {}); } catch {}
-}
-
-// ------------------------------------------------------------------ Divers
-
-function setChip(cls, key) {
-  S.chipCls = cls; S.chipKey = key;
-  const c = $("chip"); c.className = "chip " + cls; c.textContent = t(key);
-}
-function log(level, msg) {
-  const d = new Date(), tm = d.toTimeString().slice(0, 8);
-  $("log").insertAdjacentHTML("beforeend", `<div class="${esc(level)}"><span class="t">${tm}</span>${esc(msg)}</div>`);
-  $("log").scrollTop = 1e9;
-}
-// petit signal sonore généré (deux notes montantes = OK, descendantes = erreur)
-function chime(ok) {
-  const sr = 22050, notes = ok ? [880, 1320] : [440, 330], dur = 0.16, n = Math.floor(sr * dur * notes.length);
-  const buf = new DataView(new ArrayBuffer(44 + n * 2));
-  const w = (o, s) => [...s].forEach((c, i) => buf.setUint8(o + i, c.charCodeAt(0)));
-  w(0, "RIFF"); buf.setUint32(4, 36 + n * 2, true); w(8, "WAVEfmt "); buf.setUint32(16, 16, true); buf.setUint16(20, 1, true);
-  buf.setUint16(22, 1, true); buf.setUint32(24, sr, true); buf.setUint32(28, sr * 2, true); buf.setUint16(32, 2, true);
-  buf.setUint16(34, 16, true); w(36, "data"); buf.setUint32(40, n * 2, true);
-  for (let i = 0; i < n; i++) {
-    const tt = i / sr, f = notes[Math.min(notes.length - 1, Math.floor(tt / dur))], lt = tt % dur;
-    const env = Math.min(1, lt * 60) * Math.exp(-lt * 14);
-    buf.setInt16(44 + i * 2, Math.sin(2 * Math.PI * f * tt) * env * 9000, true);
-  }
-  let s = ""; new Uint8Array(buf.buffer).forEach((b) => (s += String.fromCharCode(b)));
-  return btoa(s);
+async function init() {
+  $("settingsBtn").onclick = openSettings;
+  S.cards = await api.listCards();
+  S.cardId = S.cards[0]?.id ?? null;
+  S.dest = await api.defaultDest();
+  renderAll();
 }
 
 init();
