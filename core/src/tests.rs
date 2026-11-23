@@ -451,6 +451,39 @@ fn mixed_card_is_split_and_filtered() {
 }
 
 #[test]
+fn picked_clips_only() {
+    let root = tmp("picked");
+    let src = mixed_card(&root);
+    let inv = scan(&src).unwrap();
+    let id = |name: &str| inv.items.iter().find(|i| i.name == name).unwrap().id.clone();
+    let mut job = Job::new(&src, dests(&root, 1));
+    job.only_items = Some(vec![id("C0002"), id("DSC00001")]);
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    // only the ticked clips, no "other" files, and the clips left out are not reported missing
+    assert!(s.success(), "{:?} {:?}", s.missing, s.files);
+    let mut got: Vec<&str> = s.files.iter().map(|f| f.dest.as_str()).collect();
+    got.sort();
+    assert_eq!(got, vec!["_附属文件/C0002M01.XML", "照片/DSC00001.ARW", "照片/DSC00001.JPG", "视频/C0002.MP4"]);
+    assert_eq!(s.items.len(), 2);
+    assert_copies_match(&s);
+
+    // copying the whole card next: the two clips are duplicates, the rest is new
+    let all = Job::new(&src, job.destinations.clone());
+    let dup = check_duplicates(&all, &inv, &job.destinations[0]).unwrap();
+    assert_eq!(dup.items.len(), 2);
+    assert_eq!(dup.fresh_items.len(), inv.items.len() - 2);
+
+    // after a whole-card copy, ticking a few clips ignores the "other" files already there
+    let s = run(&all, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success());
+    let dup = check_duplicates(&job, &inv, &job.destinations[0]).unwrap();
+    assert_eq!(dup.items.len(), 2);
+    assert!(dup.other_files.is_empty(), "{:?}", dup.other_files);
+    assert!(!check_duplicates(&all, &inv, &job.destinations[0]).unwrap().other_files.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn retry_copies_only_the_failed_clip() {
     let root = tmp("retry");
     let src = fx5_card(&root, "A001RTY", 3);

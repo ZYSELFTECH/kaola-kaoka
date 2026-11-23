@@ -33,6 +33,8 @@ function fakeThumb(hue, variant, w = 300, h = 200) {
   return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
 }
 
+const DEMO_T0 = Date.UTC(2026, 10, 22, 2, 0, 0) / 1000; // shooting times of the sample clips
+
 function suffix(rand) {
   const a = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
   return a[Math.floor(rand() * 36)] + a[Math.floor(rand() * 36)];
@@ -55,6 +57,7 @@ function makeFx5Card(label, reel, count, seed) {
       fps: "29.97p",
       bytes: Math.round(seconds * 54.5 * MB),
       files: 2,
+      time: DEMO_T0 + i * 240,
       thumb: fakeThumb(Math.round(rand() * 360), i),
     });
   }
@@ -85,6 +88,7 @@ function makeMixedCard() {
       fps: "25p",
       bytes: Math.round(seconds * 18.75 * MB),
       files: 2,
+      time: DEMO_T0 + i * 600,
       thumb: fakeThumb(180 + i * 25, i + 3),
     });
   }
@@ -97,6 +101,7 @@ function makeMixedCard() {
       ext: raw ? "JPG + ARW" : "JPG",
       bytes: Math.round((raw ? 34 : 9) * MB + rand() * 4 * MB),
       files: raw ? 2 : 1,
+      time: DEMO_T0 + i * 300 + 50,
       thumb: fakeThumb(20 + i * 18, i + 9),
     });
   }

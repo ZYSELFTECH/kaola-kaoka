@@ -50,6 +50,7 @@ const store = {
 };
 
 const ICON = {
+  dash: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 8h8"/></svg>',
   check: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg>',
   cross: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
   alert: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 4.5v4.2M8 11.3v.2"/><circle cx="8" cy="8" r="6.5"/></svg>',
@@ -67,6 +68,9 @@ const S = {
   cards: [],
   cardId: null,
   filter: "all",
+  unchecked: new Set(), // clips left out of the copy (all are in by default)
+  lastPick: null, // last clicked clip, for shift-click ranges
+  view: store.get("view", "time"), // clip list: "time" (by shooting time) or "format" (grouped by file type)
   dest: null,
   project: store.get("project", ""),
   settings: { ...DEFAULT_SETTINGS, ...store.get("settings", {}) },
@@ -87,7 +91,8 @@ function kinds(c) {
   return { v, p, mixed: v.length > 0 && p.length > 0 };
 }
 
-function selectedItems() {
+// Clips shown by the video/photo filter
+function visibleItems() {
   const c = card();
   if (!c) return [];
   if (S.filter === "video") return c.items.filter((i) => i.kind === "video");
@@ -95,11 +100,46 @@ function selectedItems() {
   return c.items;
 }
 
+// Clips that will be copied: shown and ticked
+function selectedItems() {
+  return visibleItems().filter((i) => !S.unchecked.has(i.id));
+}
+
+// Some shown clips are left out: copy exactly the ticked ones (and not the card's "other" files)
+function isPartial() {
+  return visibleItems().some((i) => S.unchecked.has(i.id));
+}
+
+function resetPicks() {
+  S.unchecked = new Set();
+  S.lastPick = null;
+}
+
+// Clips in shooting order; clips without a time keep their card order, after the others.
+function byTime(items) {
+  return items
+    .map((it, i) => [it, i])
+    .sort(([a, i], [b, j]) => (a.time || Infinity) - (b.time || Infinity) || i - j)
+    .map(([it]) => it);
+}
+
+// Groups by file type: videos first, then photos, the larger group first.
+function byFormat(items) {
+  const groups = new Map();
+  for (const it of byTime(items)) {
+    const key = `${it.kind}\u0000${it.ext}`;
+    if (!groups.has(key)) groups.set(key, { kind: it.kind, ext: it.ext, items: [] });
+    groups.get(key).items.push(it);
+  }
+  return [...groups.values()].sort((a, b) =>
+    (a.kind === "video" ? 0 : 1) - (b.kind === "video" ? 0 : 1) || b.items.length - a.items.length || a.ext.localeCompare(b.ext));
+}
+
 function neededBytes() {
   const c = card();
   if (!c) return 0;
   const base = selectedItems().reduce((a, i) => a + i.bytes, 0);
-  return base + (S.filter === "all" ? c.other.bytes : 0);
+  return base + (S.filter === "all" && !isPartial() ? c.other.bytes : 0);
 }
 
 // ------------------------------------------------------------------ folder name template
@@ -215,6 +255,7 @@ function selectCard(id) {
   if (busy()) return;
   S.cardId = id;
   S.filter = "all";
+  resetPicks();
   resetRun();
   renderAll();
 }
@@ -271,7 +312,8 @@ function updateFolderName() {
 
 function tileHTML(it) {
   const st = S.items.get(it.id);
-  const state = st ? st.state : busy() || S.phase === "done" ? "waiting" : "";
+  const idle = S.phase === "idle";
+  const state = st ? st.state : idle ? "" : inJob(it.id) ? "waiting" : "excluded";
   const badge = {
     copying: `<span class="badge copying">${t("st_copying")}</span>`,
     verifying: `<span class="badge verifying">${t("st_verifying")}</span>`,
@@ -290,23 +332,48 @@ function tileHTML(it) {
     : it.thumbRel
       ? `<img data-thumb="${esc(it.id)}" alt="" draggable="false">`
       : `<span class="noimg">${esc(it.ext)}</span>`;
-  return `<div class="tile ${state}" data-id="${esc(it.id)}">
-    <div class="thumb">${img}${over}${badge}${bar}</div>
+  const off = idle && S.unchecked.has(it.id);
+  const pick = idle ? `<span class="pick">${ICON.check}</span>` : "";
+  return `<div class="tile ${state}${off ? " off" : ""}" data-id="${esc(it.id)}">
+    <div class="thumb">${img}${over}${badge}${bar}${pick}</div>
     <div class="tile-name">${esc(it.name)}</div>
     <div class="tile-meta"><span>${meta}</span><span class="num">${fmtBytes(it.bytes)}</span></div>
   </div>`;
 }
 
-function renderClips() {
+// Clips of the running or finished copy (all of them before a copy starts)
+let jobIds = [null, null];
+function inJob(id) {
+  if (!S.job) return true;
+  if (jobIds[0] !== S.job.items) jobIds = [S.job.items, new Set(S.job.items)];
+  return jobIds[1].has(id);
+}
+
+// Groups as shown in the format view (same order as on screen)
+function shownGroups() {
+  return byFormat(visibleItems());
+}
+
+function groupPick(g) {
+  const n = g.items.filter((i) => !S.unchecked.has(i.id)).length;
+  return n === g.items.length ? "" : n === 0 ? "off" : "some";
+}
+
+function groupHeadHTML(g, ix) {
+  const st = S.phase === "idle" ? groupPick(g) : "";
+  const pick = S.phase === "idle" ? `<span class="pick">${st === "some" ? ICON.dash : ICON.check}</span>` : "";
+  return `<div class="group-head ${st}" data-group="${ix}">${pick}<span class="name">${esc(g.ext)}</span><span class="num">${t("n_items", { n: g.items.length })}${EM}${fmtBytes(g.items.reduce((a, i) => a + i.bytes, 0))}</span></div>`;
+}
+
+function renderClipsHead() {
   const c = card();
   const head = $("clipsHead");
-  const grid = $("grid");
   if (!c) {
     head.innerHTML = `<span class="title">${t("clips")}</span>`;
-    grid.innerHTML = "";
     return;
   }
   const k = kinds(c);
+  const shown = visibleItems();
   const sel = selectedItems();
   const bytes = sel.reduce((a, i) => a + i.bytes, 0);
   const title = k.mixed
@@ -316,15 +383,91 @@ function renderClips() {
         <button data-f="photo" class="${S.filter === "photo" ? "on" : ""}"${busy() ? " disabled" : ""}>${t("only_photo")}<span class="count num">${k.p.length}</span></button>
       </div>`
     : `<span class="title">${k.p.length ? t("photos") : t("videos")} <span class="num">${c.items.length}</span></span>`;
-  head.innerHTML = `${title}<span class="spacer"></span><span class="sum num">${t("n_items", { n: sel.length })}${EM}${fmtBytes(bytes)}</span>`;
+  const view = `<div class="seg" id="viewSeg">${[["time", t("view_time")], ["format", t("view_format")]]
+    .map(([v, label]) => `<button data-v="${v}" class="${S.view === v ? "on" : ""}">${label}</button>`)
+    .join("")}</div>`;
+  const idle = S.phase === "idle";
+  const count = idle && sel.length < shown.length ? t("n_selected", { n: sel.length, total: shown.length }) : t("n_items", { n: sel.length });
+  const all = idle && shown.length
+    ? `<button class="btn quiet small" id="pickAll">${sel.length === shown.length ? t("select_none") : t("select_all")}</button>`
+    : "";
+  head.innerHTML = `${title}<span class="spacer"></span>${all}<span class="sum num">${count}${EM}${fmtBytes(bytes)}</span>${view}`;
   head.querySelectorAll("[data-f]").forEach((b) => (b.onclick = () => {
     S.filter = b.dataset.f;
+    S.lastPick = null;
     renderClips();
     renderDest();
     renderDock();
   }));
-  grid.innerHTML = sel.length ? sel.map(tileHTML).join("") : `<div class="grid-empty">—</div>`;
+  head.querySelectorAll("[data-v]").forEach((b) => (b.onclick = () => {
+    if (S.view === b.dataset.v) return;
+    S.view = b.dataset.v;
+    store.set("view", S.view);
+    renderClips();
+  }));
+  const pa = $("pickAll");
+  if (pa) pa.onclick = () => {
+    const none = selectedItems().length === visibleItems().length;
+    setPicked(visibleItems().map((i) => i.id), !none);
+  };
+}
+
+function renderClips() {
+  const c = card();
+  const grid = $("grid");
+  renderClipsHead();
+  grid.classList.toggle("picking", S.phase === "idle");
+  grid.onclick = onGridClick;
+  if (!c) {
+    grid.innerHTML = "";
+    return;
+  }
+  const shown = visibleItems();
+  if (!shown.length) grid.innerHTML = `<div class="grid-empty">—</div>`;
+  else if (S.view === "format") grid.innerHTML = shownGroups().map((g, ix) => groupHeadHTML(g, ix) + g.items.map(tileHTML).join("")).join("");
+  else grid.innerHTML = byTime(shown).map(tileHTML).join("");
   hydrateThumbs(grid);
+}
+
+// Tick or untick clips, then refresh what depends on the selection (without redrawing thumbnails).
+function setPicked(ids, on) {
+  for (const id of ids) on ? S.unchecked.delete(id) : S.unchecked.add(id);
+  const grid = $("grid");
+  grid.querySelectorAll(".tile[data-id]").forEach((el) => el.classList.toggle("off", S.unchecked.has(el.dataset.id)));
+  if (S.view === "format") {
+    const groups = shownGroups();
+    grid.querySelectorAll(".group-head[data-group]").forEach((el) => {
+      const g = groups[+el.dataset.group];
+      if (g) el.outerHTML = groupHeadHTML(g, +el.dataset.group);
+    });
+  }
+  renderClipsHead();
+  renderDest();
+  renderDock();
+}
+
+function onGridClick(e) {
+  if (S.phase !== "idle") return;
+  const gh = e.target.closest(".group-head[data-group]");
+  if (gh) {
+    const g = shownGroups()[+gh.dataset.group];
+    if (g) setPicked(g.items.map((i) => i.id), groupPick(g) !== "");
+    return;
+  }
+  const tile = e.target.closest(".tile[data-id]");
+  if (!tile) return;
+  const id = tile.dataset.id;
+  const on = S.unchecked.has(id);
+  let ids = [id];
+  if (e.shiftKey && S.lastPick && S.lastPick !== id) {
+    // range in the order shown on screen
+    const order = [...$("grid").querySelectorAll(".tile[data-id]")].map((el) => el.dataset.id);
+    const a = order.indexOf(S.lastPick);
+    const b = order.indexOf(id);
+    if (a >= 0 && b >= 0) ids = order.slice(Math.min(a, b), Math.max(a, b) + 1);
+  }
+  S.lastPick = id;
+  setPicked(ids, on);
 }
 
 const thumbObserver = "IntersectionObserver" in window
@@ -499,6 +642,7 @@ function resetRun() {
 
 async function nextCard() {
   resetRun();
+  resetPicks();
   S.verify = S.settings.verify;
   if (S.cardsDirty) await reloadCards();
   else renderAll();
@@ -507,7 +651,10 @@ async function nextCard() {
 async function reloadCards() {
   S.cardsDirty = false;
   S.cards = await api.listCards();
-  if (!S.cards.some((c) => c.id === S.cardId)) S.cardId = S.cards[0]?.id ?? null;
+  if (!S.cards.some((c) => c.id === S.cardId)) {
+    S.cardId = S.cards[0]?.id ?? null;
+    resetPicks();
+  }
   S.filter = "all";
   resetRun();
   renderAll();
@@ -519,6 +666,7 @@ async function start() {
   const job = {
     card_id: c.id,
     items: selectedItems().map((i) => i.id),
+    partial: isPartial(),
     filter: S.filter,
     dest: S.dest.path,
     project: S.project,

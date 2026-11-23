@@ -6,6 +6,7 @@
 //! - `<NAME>_CINE/MEDIAPRO.xml`  (FX5 and other cine cameras writing X-OCN)
 //! - `XDROOT/MEDIAPRO.XML`        (XDCAM / Venice-style cards)
 //! - `PRIVATE/M4ROOT/MEDIAPRO.XML` (Alpha / FX3 / FX30 XAVC S cards)
+//! - `M4ROOT/MEDIAPRO.XML`         (XAVC on cinema cameras such as the FX5, next to `_CINE`)
 //!
 //! Parsing is deliberately simple string scanning: these files are small, flat and
 //! machine-written, and a parsing failure only means falling back to extension rules.
@@ -155,7 +156,7 @@ fn find_mediapro(root: &Path) -> Vec<(String, String)> {
         tops.sort();
         for top in tops {
             let up = top.to_ascii_uppercase();
-            if up.ends_with("_CINE") || up == "XDROOT" {
+            if up.ends_with("_CINE") || up == "XDROOT" || up == "M4ROOT" {
                 try_dir(top);
             } else if up == "PRIVATE" {
                 // PRIVATE/M4ROOT, whatever its case
@@ -187,7 +188,7 @@ fn sony_system_files(root: &Path) -> Vec<String> {
         let system = up.starts_with("AVF_INFO/")
             || up == "SONY/SONYCARD.IND"
             || up.starts_with("PRIVATE/DATABASE/")
-            || (up.starts_with("PRIVATE/M4ROOT/") && matches!(name, "STATUS.BIN" | "CUEUP.XML"))
+            || ((up.starts_with("PRIVATE/M4ROOT/") || up.starts_with("M4ROOT/")) && matches!(name, "STATUS.BIN" | "CUEUP.XML"))
             || (up.starts_with("XDROOT/") && name == "CUEUP.XML");
         if system {
             out.push(rel);

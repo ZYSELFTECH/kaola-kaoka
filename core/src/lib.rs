@@ -268,7 +268,8 @@ pub fn scan(source: &Path) -> Result<Inventory, String> {
 pub fn check_duplicates(job: &Job, inv: &Inventory, dest_root: &Path) -> Option<Duplicates> {
     let sel = job.selection();
     let ids: Vec<String> = (0..inv.items.len()).filter(|&i| plan::item_selected(inv, &sel, i)).map(|i| inv.items[i].id.clone()).collect();
-    history::find_duplicates(dest_root, inv, &ids)
+    let with_other = sel.filter == Filter::All && sel.only_items.is_none();
+    history::find_duplicates(dest_root, inv, &ids, with_other)
 }
 
 /// Free space on the volume holding `path`.

@@ -80,6 +80,8 @@ pub struct Item {
     pub folder: Option<String>,
     /// Listed in the camera's own index
     pub indexed: bool,
+    /// When it was shot: modification time of the main file, Unix seconds (0 if unknown)
+    pub time: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -184,6 +186,7 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
             fps: c.fps.clone(),
             folder: None,
             indexed: true,
+            time: 0,
         });
     }
     for s in &card.system_files {
@@ -264,6 +267,7 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
             fps: String::new(),
             folder: g.is_folder.then(|| g.rel_path.clone()),
             indexed: false,
+            time: 0,
         });
     }
 
@@ -329,6 +333,7 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
             fps: String::new(),
             folder: None,
             indexed: false,
+            time: 0,
         });
     }
 
@@ -340,6 +345,10 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
     let items: Vec<Item> = order.iter().map(|&old| sorted[old].take().unwrap()).collect();
     for f in &mut files {
         f.item = f.item.map(|old| remap[&old]);
+    }
+    let mut items = items;
+    for it in &mut items {
+        it.time = files[it.files[0]].mtime_secs();
     }
 
     let brand = if card.kind == CardKind::Sony {
@@ -646,6 +655,51 @@ pub(crate) mod tests {
         assert!(d.contains(&"A001C001_261122AB.mxf".to_string()));
         assert!(d.contains(&"A001C001_261122ABM01.xml".to_string()));
         assert!(!d.iter().any(|x| x.contains('/')), "flat layout: {d:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fx5_card_with_xavc_clips() {
+        // the FX5 writes XAVC to M4ROOT at the card root, next to the X-OCN _CINE folder
+        let root = tmp("fx5xavc");
+        let card = fx5_card(&root, "A001TEST", 2);
+        let mut mats = String::new();
+        for i in 1..=2 {
+            let n = format!("A002C{i:03}_261123UD");
+            put(&card, &format!("M4ROOT/CLIP/{n}.MP4"), &vec![7; 800]);
+            put(
+                &card,
+                &format!("M4ROOT/CLIP/{n}M01.XML"),
+                br#"<NonRealTimeMeta><VideoLayout pixel="3840" numOfVerticalLine="2160" aspectRatio="16:9"/></NonRealTimeMeta>"#,
+            );
+            put(&card, &format!("M4ROOT/THMBNL/{n}T01.JPG"), b"\xff\xd8t");
+            mats.push_str(&format!(
+                r#"<Material uri="./CLIP/{n}.MP4" type="MP4" videoType="AVC140_3840_2160_H422P@L51" fps="29.97p" dur="165"><RelevantInfo uri="./CLIP/{n}M01.XML" type="XML"/><RelevantInfo uri="./THMBNL/{n}T01.JPG" type="JPG"/></Material>
+"#
+            ));
+        }
+        put(
+            &card,
+            "M4ROOT/MEDIAPRO.XML",
+            format!(r#"<?xml version="1.0" encoding="UTF-8"?><MediaProfile xmlns="http://xmlns.sony.net/pro/metadata/mediaprofile" version="2.60"><Properties><System systemKind="ILME-FX5"/><Attached mediaId="XAVC1" mediaName=""/></Properties><Contents>{mats}</Contents></MediaProfile>"#).as_bytes(),
+        );
+        put(&card, "M4ROOT/GENERAL/LUT/SL3SG3Ctos709.cube", b"lut");
+        let inv = inventory(&card).unwrap();
+        assert!(inv.items.iter().all(|i| i.kind == ItemKind::Video), "{:?}", inv.items.iter().map(|i| &i.id).collect::<Vec<_>>());
+        assert_eq!(inv.items.len(), 4);
+        assert!(inv.items.iter().all(|i| i.time > 0), "shooting time from the main file");
+        let mp4 = inv.items.iter().find(|i| i.ext == "MP4").unwrap();
+        assert!(mp4.indexed && mp4.files.len() == 2, "{mp4:?}");
+        assert_eq!(mp4.thumb.as_deref(), Some("M4ROOT/THMBNL/A002C001_261123UDT01.JPG"));
+        assert!((mp4.duration_s.unwrap() - 165.0 / 29.97).abs() < 0.01);
+        assert_eq!(mp4.res, "4K");
+        assert!(inv.files.iter().filter(|f| f.rel.contains("THMBNL")).all(|f| f.kind == FileKind::Thumb));
+        assert!(inv.missing.is_empty());
+
+        let d = dests(&inv, &plan(&inv, &Selection { aux: "_附属文件".into(), ..sel() }, &HashSet::new()));
+        assert!(d.contains(&"A002C001_261123UD.MP4".to_string()), "{d:?}");
+        assert!(d.contains(&"_附属文件/A002C001_261123UDM01.XML".to_string()), "{d:?}");
+        assert!(!d.iter().any(|x| x.contains("THMBNL") || x.contains("MEDIAPRO")), "{d:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

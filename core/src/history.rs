@@ -129,8 +129,9 @@ pub struct Duplicates {
 }
 
 /// Looks in `dest_root` (one level of folders) for earlier copies of this card.
-/// `candidates` are the item ids about to be copied. Returns the folder with the most matches.
-pub fn find_duplicates(dest_root: &Path, inv: &Inventory, candidates: &[String]) -> Option<Duplicates> {
+/// `candidates` are the item ids about to be copied; `with_other`: the card's "other" files are
+/// copied too (whole card). Returns the folder with the most matches.
+pub fn find_duplicates(dest_root: &Path, inv: &Inventory, candidates: &[String], with_other: bool) -> Option<Duplicates> {
     let card_id = inv.card.identity();
     let rd = fs::read_dir(dest_root).ok()?;
     let mut best: Option<Duplicates> = None;
@@ -174,7 +175,7 @@ pub fn find_duplicates(dest_root: &Path, inv: &Inventory, candidates: &[String])
         let other_files: Vec<String> = inv
             .files
             .iter()
-            .filter(|f| f.kind == FileKind::Other && present(&f.rel, f.size, f.mtime_secs()))
+            .filter(|f| with_other && f.kind == FileKind::Other && present(&f.rel, f.size, f.mtime_secs()))
             .map(|f| f.rel.clone())
             .collect();
         if items.is_empty() && other_files.is_empty() {
