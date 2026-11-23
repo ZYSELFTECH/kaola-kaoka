@@ -59,6 +59,7 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         "dir_video" => ["视频", "Video"],
         "dir_photo" => ["照片", "Photos"],
         "dir_other" => ["其他", "Other"],
+        "dir_aux" => ["_附属文件", "_Extras"],
         "report_suffix" => ["报告", "report"],
         "session_suffix" => ["第{n}次", "part{n}"],
         "reverify_suffix" => ["补校验", "reverify"],

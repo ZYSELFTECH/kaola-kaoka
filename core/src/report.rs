@@ -13,9 +13,13 @@ use std::path::{Path, PathBuf};
 /// Embedded thumbnails stop after this many bytes, to keep the report light.
 const THUMB_BUDGET: usize = 12 * 1024 * 1024;
 
-pub fn write_all(s: &Summary, inv: &Inventory, dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// Writes the checksum list and the report of one copy folder into its "not footage" folder.
+pub fn write_all(s: &Summary, inv: &Inventory, folder: &Path) -> Result<Vec<PathBuf>, String> {
     let l = s.job.lang.as_str();
-    let base = &s.folder_name;
+    let base = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| s.folder_name.clone());
+    let dir = history::aux_dir(folder, tr(l, "dir_aux"));
+    fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    let up = up_to(folder, &dir);
     let part = if s.session > 1 { format!("_{}", fill(tr(l, "session_suffix"), &[("n", s.session.to_string())])) } else { String::new() };
     let mut out = vec![];
     let mut w = |name: String, data: Vec<u8>| -> Result<(), String> {
@@ -25,7 +29,7 @@ pub fn write_all(s: &Summary, inv: &Inventory, dir: &Path) -> Result<Vec<PathBuf
         Ok(())
     };
     if s.files.iter().any(|f| f.ok) {
-        w(format!("{base}{part}.mhl"), mhl(s).into_bytes())?;
+        w(format!("{base}{part}.mhl"), mhl(s, &up).into_bytes())?;
     }
     w(format!("{base}_{}{part}.html", tr(l, "report_suffix")), html(s, inv).into_bytes())?;
     Ok(out)
@@ -62,9 +66,14 @@ where
     d.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
+/// "../" for each level between `dir` and `folder` (MHL paths are relative to the list itself).
+fn up_to(folder: &Path, dir: &Path) -> String {
+    "../".repeat(dir.strip_prefix(folder).map(|r| r.components().count()).unwrap_or(0))
+}
+
 /// MHL 1.1 ("hashlist", read by Silverstack, ShotPut, Hedge, YoYotta, mhl-tool…).
-/// Paths are relative to the copy folder.
-fn mhl(s: &Summary) -> String {
+/// Paths are relative to the list's own folder: `up` leads from there to the copy folder.
+fn mhl(s: &Summary, up: &str) -> String {
     let (user, host) = user_host();
     let tag = s.job.algo.mhl_tag();
     let mut x = String::new();
@@ -80,7 +89,7 @@ fn mhl(s: &Summary) -> String {
     let _ = writeln!(x, "  </creatorinfo>");
     for f in s.files.iter().filter(|f| f.ok) {
         let _ = writeln!(x, "  <hash>");
-        let _ = writeln!(x, "    <file>{}</file>", xml_escape(&f.dest));
+        let _ = writeln!(x, "    <file>{}</file>", xml_escape(&format!("{up}{}", f.dest)));
         let _ = writeln!(x, "    <size>{}</size>", f.size);
         let _ = writeln!(x, "    <{tag}>{}</{tag}>", f.source_hash);
         let _ = writeln!(x, "    <hashdate>{}</hashdate>", iso(&s.finished));
@@ -382,7 +391,9 @@ pub fn write_reverify(r: &ReverifyReport, lang: &str) -> Result<Vec<PathBuf>, St
         h.push_str("</ul></section>");
     }
     let _ = write!(h, "<footer>{APP_NAME} {APP_VERSION}　{}</footer></main></body></html>", esc(tr(l, "based_on")));
-    let p = r.folder.join(name);
+    let dir = history::aux_dir(&r.folder, tr(l, "dir_aux"));
+    fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    let p = dir.join(name);
     fs::write(&p, h).map_err(|e| format!("{} : {e}", p.display()))?;
     Ok(vec![p])
 }

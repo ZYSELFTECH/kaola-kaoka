@@ -418,6 +418,9 @@ pub struct Selection {
     pub only_items: Option<HashSet<String>>,
     /// Folder names used in flat layout: (videos, photos, other)
     pub names: (String, String, String),
+    /// Folder for what is not footage (checksum lists, reports, video clip sidecars such as
+    /// Sony M01.XML), so the copy's own level holds footage only. Empty: sidecars stay with clips.
+    pub aux: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -482,6 +485,10 @@ pub fn plan(inv: &Inventory, sel: &Selection, taken: &HashSet<String>) -> Vec<Pl
                     let folder_name = name_of(folder);
                     let inside = rel.strip_prefix(folder.as_str()).unwrap_or(rel).trim_start_matches('/');
                     format!("{prefix}{folder_name}/{inside}")
+                }
+                // a video clip's sidecar goes with the other files that are not footage
+                None if it.kind == ItemKind::Video && inv.files[f].kind == FileKind::Sidecar && !sel.aux.is_empty() => {
+                    format!("{}/{}", sel.aux, name_of(rel))
                 }
                 None => format!("{prefix}{}", name_of(rel)),
             };
@@ -639,6 +646,33 @@ pub(crate) mod tests {
         assert!(d.contains(&"A001C001_261122AB.mxf".to_string()));
         assert!(d.contains(&"A001C001_261122ABM01.xml".to_string()));
         assert!(!d.iter().any(|x| x.contains('/')), "flat layout: {d:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidecars_go_to_the_aux_folder() {
+        let root = tmp("aux");
+        let card = fx5_card(&root, "A001TEST", 2);
+        let inv = inventory(&card).unwrap();
+        let s = Selection { aux: "_附属文件".into(), ..sel() };
+        let d = dests(&inv, &plan(&inv, &s, &HashSet::new()));
+        // footage alone at the top, the M01.XML sidecars in the aux folder
+        assert_eq!(
+            d,
+            vec![
+                "A001C001_261122AB.mxf",
+                "A001C002_261122AB.mxf",
+                "_附属文件/A001C001_261122ABM01.xml",
+                "_附属文件/A001C002_261122ABM01.xml",
+            ],
+            "{d:?}"
+        );
+        // mixed card: video sidecars in the aux folder, next to 视频/ and 照片/
+        let card = mixed_card(&root);
+        let inv = inventory(&card).unwrap();
+        let d = dests(&inv, &plan(&inv, &s, &HashSet::new()));
+        assert!(d.iter().any(|x| x.starts_with("_附属文件/") && x.ends_with("M01.XML")), "{d:?}");
+        assert!(d.iter().filter(|x| x.starts_with("视频/")).all(|x| x.ends_with(".MP4")), "{d:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -7,6 +7,7 @@
 //!
 //! Copy options:
 //!   --project NAME        project name in the folder name
+//!   --name TEMPLATE       folder name template, e.g. "{短日期}_{机型}_{卷号}" (default "{日期}_{项目}_{卡名}")
 //!   --verify fast|full    fast (default) or full read-back
 //!   --reread              read the card twice
 //!   --only video|photo    copy one kind only
@@ -25,7 +26,7 @@ use std::sync::atomic::AtomicBool;
 
 fn usage(msg: &str) -> ! {
     eprintln!("{msg}");
-    eprintln!("usage: kaola-cli <card> <dest> [dest…] [--project X] [--verify fast|full] [--reread] [--only video|photo] [--no-split] [--layout flat|mirror] [--skip-duplicates] [--algo xxh64|xxh3|md5|sha1] [--lang zh|en] [--json]");
+    eprintln!("usage: kaola-cli <card> <dest> [dest…] [--project X] [--name TEMPLATE] [--verify fast|full] [--reread] [--only video|photo] [--no-split] [--layout flat|mirror] [--skip-duplicates] [--algo xxh64|xxh3|md5|sha1] [--lang zh|en] [--json]");
     eprintln!("       kaola-cli --scan <card> | --check-dups <card> <dest> | --reverify <folder>");
     exit(2)
 }
@@ -88,6 +89,7 @@ fn main() {
         let mut value = |name: &str| it.next().unwrap_or_else(|| usage(&format!("{name} needs a value")));
         match a.as_str() {
             "--project" => job.project = value("--project"),
+            "--name" => job.folder_template = value("--name"),
             "--operator" => job.operator = value("--operator"),
             "--notes" => job.notes = value("--notes"),
             "--reread" => job.source_reread = true,

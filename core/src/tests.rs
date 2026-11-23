@@ -242,18 +242,106 @@ fn fx5_card_end_to_end() {
     assert!(s.items.iter().all(|i| i.ok && i.copied && !i.skipped));
     assert_copies_match(&s);
     let dir = &s.dest_dirs[0];
-    let mut names: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    assert_eq!(names.len(), 4 * 2 + 3, "{names:?}"); // clips + sidecars, MHL, report, record
+    let list = |d: &Path| -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    // footage alone at the top, everything else in _附属文件
+    let top = list(dir);
+    assert_eq!(top.len(), 4 + 1, "{top:?}");
+    assert!(top.iter().all(|n| n.ends_with(".mxf") || n == "_附属文件"), "{top:?}");
+    let aux = dir.join("_附属文件");
+    let names = list(&aux);
+    assert_eq!(names.len(), 4 + 3, "{names:?}"); // sidecars, MHL, report, record
     assert!(names.contains(&history::RECORD_FILE.to_string()));
     assert!(names.contains(&format!("{}.mhl", s.folder_name)));
     assert!(names.contains(&format!("{}_报告.html", s.folder_name)));
+    assert!(names.contains(&"A001C001_261122ABM01.xml".to_string()));
     assert!(!names.iter().any(|n| n.contains("Thmbnl") || n.contains("MEDIAPRO") || n == "PRIVATE"));
+    // MHL paths are relative to the list itself
+    let mhl = fs::read_to_string(aux.join(format!("{}.mhl", s.folder_name))).unwrap();
+    assert!(mhl.contains("<file>../A001C001_261122AB.mxf</file>"), "{mhl}");
+    assert!(mhl.contains("<file>../_附属文件/A001C001_261122ABM01.xml</file>"), "{mhl}");
     let rec = history::load(dir).unwrap();
     assert_eq!(rec.sessions.len(), 1);
     assert_eq!(rec.sessions[0].files.len(), 8);
-    let html = fs::read_to_string(dir.join(format!("{}_报告.html", s.folder_name))).unwrap();
+    let html = fs::read_to_string(aux.join(format!("{}_报告.html", s.folder_name))).unwrap();
     assert!(html.contains("A001C001_261122AB") && html.contains("data:image/jpeg;base64,"));
+    // re-verification finds the list in _附属文件, flags nothing extra, writes its report there too
+    let r = reverify_folder(dir, "zh", &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(r.ok && r.files_ok == 8 && r.extra.is_empty(), "{:?} {:?}", r.errors, r.extra);
+    assert!(r.reports[0].starts_with(&aux));
+    assert_eq!(list(dir), top);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn folder_name_template() {
+    let root = tmp("naming");
+    let src = fx5_card(&root, "A001TEST", 1);
+    let mut job = Job::new(&src, dests(&root, 1));
+    job.folder_template = "{短日期}_{机型}_{项目}_{卷号}".into();
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success());
+    let want = format!("{}_FX5_A001", s.started.format("%y%m%d"));
+    assert_eq!(s.folder_name, want);
+    assert_eq!(s.dest_dirs[0].file_name().unwrap().to_string_lossy(), want);
+    assert!(s.dest_dirs[0].join("_附属文件").join(format!("{want}.mhl")).is_file());
+    // same name again: a new folder "_2", and the summary says so (the app re-verifies by this name)
+    let s2 = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert_eq!(s2.folder_name, format!("{want}_2"));
+    assert_eq!(s2.dest_dirs[0].file_name().unwrap().to_string_lossy(), s2.folder_name);
+    assert!(s2.dest_dirs[0].join("_附属文件").join(format!("{want}_2.mhl")).is_file());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Copies made before _附属文件 existed (record, list and sidecars at the top) still work:
+/// duplicates are found, re-verification reads them, adding to them keeps everything checkable.
+#[test]
+fn copies_in_the_old_layout_still_work() {
+    let root = tmp("oldlayout");
+    let src = fx5_card(&root, "A001OLD", 3);
+    let dest = dests(&root, 1);
+    let away = root.join("away");
+    fs::create_dir_all(&away).unwrap();
+    let last = "A001C003_261122AB";
+    fs::rename(src.join(format!("A001OLD_CINE/Clip/{last}")), away.join(last)).unwrap();
+    let s1 = run(&Job::new(&src, dest.clone()), &AtomicBool::new(false), &mut quiet()).unwrap();
+    let dir = s1.dest_dirs[0].clone();
+    // turn it into an old-layout copy: everything at the top, list paths without "../"
+    let aux = dir.join("_附属文件");
+    for e in fs::read_dir(&aux).unwrap().flatten() {
+        fs::rename(e.path(), dir.join(e.file_name())).unwrap();
+    }
+    fs::remove_dir(&aux).unwrap();
+    let mhl_path = dir.join(format!("{}.mhl", s1.folder_name));
+    let mhl = fs::read_to_string(&mhl_path).unwrap().replace("../_附属文件/", "").replace("../", "");
+    fs::write(&mhl_path, mhl).unwrap();
+    let mut rec = history::load(&dir).unwrap();
+    rec.sessions[0].files.iter_mut().for_each(|f| f.dest = f.dest.replace("_附属文件/", ""));
+    fs::write(dir.join(history::RECORD_FILE), serde_json::to_vec(&rec).unwrap()).unwrap();
+    assert!(history::record_path(&dir).unwrap().parent() == Some(dir.as_path()));
+    let r = reverify_folder(&dir, "zh", &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(r.ok && r.files_ok == 4 && r.extra.is_empty(), "{:?} {:?}", r.errors, r.extra);
+
+    // a new clip on the card: the old copy is found, and the new clip is added to it
+    fs::rename(away.join(last), src.join(format!("A001OLD_CINE/Clip/{last}"))).unwrap();
+    let job = Job::new(&src, dest.clone());
+    let dup = check_duplicates(&job, &scan(&src).unwrap(), &dest[0]).unwrap();
+    assert_eq!((dup.items.len(), dup.fresh_items.len()), (2, 1));
+    let mut add = job.clone();
+    add.skip_items = dup.items.clone();
+    add.append_to = Some(dup.folder_name.clone());
+    let s2 = run(&add, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s2.success(), "{:?}", s2.files.iter().filter(|f| !f.ok).collect::<Vec<_>>());
+    // the record stays where it was; the new list and report go to _附属文件
+    assert!(dir.join(history::RECORD_FILE).is_file() && !aux.join(history::RECORD_FILE).exists());
+    assert_eq!(history::load(&dir).unwrap().sessions.len(), 2);
+    assert!(aux.join(format!("{}_第2次.mhl", s1.folder_name)).is_file());
+    assert!(aux.join(format!("{last}M01.xml")).is_file());
+    let r = reverify_folder(&dir, "zh", &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(r.ok && r.files_ok == 6 && r.extra.is_empty(), "{:?} {:?}", r.errors, r.extra);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -301,8 +389,8 @@ fn duplicates_skip_append_or_copy_again() {
     assert_eq!(s2.dest_dirs[0], first_dir);
     assert_eq!(s2.items.iter().filter(|i| i.skipped).count(), 3);
     assert_eq!(fs::metadata(&old_file).unwrap().modified().unwrap(), old_mtime);
-    assert!(first_dir.join(format!("{}_第2次.mhl", s2.folder_name)).exists());
-    assert!(first_dir.join(format!("{}_报告_第2次.html", s2.folder_name)).exists());
+    assert!(first_dir.join("_附属文件").join(format!("{}_第2次.mhl", s2.folder_name)).exists());
+    assert!(first_dir.join("_附属文件").join(format!("{}_报告_第2次.html", s2.folder_name)).exists());
     assert!(!fs::read_dir(&first_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("_2.")));
     assert_eq!(history::load(&first_dir).unwrap().sessions.len(), 2);
     // both lists together cover the whole folder
@@ -316,11 +404,14 @@ fn duplicates_skip_append_or_copy_again() {
     let mut none = job.clone();
     none.skip_items = dup.items.clone();
     none.append_to = Some(dup.folder_name.clone());
+    let aux_files = || fs::read_dir(first_dir.join("_附属文件")).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>();
     let before: Vec<_> = fs::read_dir(&first_dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    let before_aux = aux_files();
     let s = run(&none, &AtomicBool::new(false), &mut quiet()).unwrap();
     assert_eq!((s.total_files, s.files_ok), (0, 0));
     assert!(s.reports.is_empty());
     assert_eq!(fs::read_dir(&first_dir).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>(), before);
+    assert_eq!(aux_files(), before_aux);
     // "全部重新拷": a new folder next to the first one
     let s3 = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
     assert!(s3.success());
@@ -336,7 +427,7 @@ fn mixed_card_is_split_and_filtered() {
     let s = run(&Job::new(&src, dests(&root, 1)), &AtomicBool::new(false), &mut quiet()).unwrap();
     assert!(s.success(), "{:?}", s.files.iter().filter(|f| !f.ok).collect::<Vec<_>>());
     let dir = &s.dest_dirs[0];
-    for p in ["视频/C0001.MP4", "视频/C0001M01.XML", "照片/DSC00001.ARW", "照片/DSC00004.JPG", "其他/PRIVATE/M4ROOT/SUB/C0001S03.MP4"] {
+    for p in ["视频/C0001.MP4", "_附属文件/C0001M01.XML", "照片/DSC00001.ARW", "照片/DSC00004.JPG", "其他/PRIVATE/M4ROOT/SUB/C0001S03.MP4"] {
         assert!(dir.join(p).is_file(), "{p}");
     }
     assert_copies_match(&s);
@@ -355,7 +446,7 @@ fn mixed_card_is_split_and_filtered() {
     en.lang = "en".into();
     let s = run(&en, &AtomicBool::new(false), &mut quiet()).unwrap();
     assert!(s.dest_dirs[0].join("Video/C0001.MP4").is_file());
-    assert!(s.dest_dirs[0].join(format!("{}_report.html", s.folder_name)).is_file());
+    assert!(s.dest_dirs[0].join("_Extras").join(format!("{}_report.html", s.folder_name)).is_file());
     let _ = fs::remove_dir_all(&root);
 }
 

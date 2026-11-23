@@ -17,6 +17,7 @@ pub mod clips;
 pub mod hash;
 pub mod history;
 pub mod i18n;
+pub mod naming;
 pub mod plan;
 pub mod rawio;
 mod report;
@@ -90,6 +91,9 @@ pub struct Job {
     /// Add to this existing copy folder (name inside each destination) instead of creating one
     #[serde(default)]
     pub append_to: Option<String>,
+    /// Copy folder name template, see `naming`
+    #[serde(default = "default_template")]
+    pub folder_template: String,
 }
 
 fn default_algo() -> Algo {
@@ -100,6 +104,9 @@ fn default_lang() -> String {
 }
 fn default_true() -> bool {
     true
+}
+fn default_template() -> String {
+    naming::DEFAULT_TEMPLATE.into()
 }
 
 impl Job {
@@ -122,6 +129,7 @@ impl Job {
             skip_files: vec![],
             only_items: None,
             append_to: None,
+            folder_template: default_template(),
         }
     }
 
@@ -135,6 +143,7 @@ impl Job {
             skip_files: self.skip_files.iter().cloned().collect(),
             only_items: self.only_items.as_ref().map(|v| v.iter().cloned().collect()),
             names: (tr(lg, "dir_video").into(), tr(lg, "dir_photo").into(), tr(lg, "dir_other").into()),
+            aux: tr(lg, "dir_aux").into(),
         }
     }
 }
@@ -267,25 +276,12 @@ pub fn free_space(path: &Path) -> Option<u64> {
     fs2::available_space(path).ok()
 }
 
-fn sanitize(s: &str) -> String {
-    s.trim()
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect::<String>()
-        .trim_matches('_')
-        .to_string()
-}
-
-/// Copy folder name: 2026-11-22_项目名_A001C2UL
-pub fn folder_name(project: &str, card_label: &str, at: DateTime<Local>) -> String {
-    let mut parts = vec![at.format("%Y-%m-%d").to_string()];
-    for p in [project, card_label] {
-        let s = sanitize(p);
-        if !s.is_empty() {
-            parts.push(s);
-        }
-    }
-    parts.join("_")
+/// Copy folder name from the job's template (default "2026-11-22_项目名_A001C2UL").
+pub fn folder_name(job: &Job, card: &card::CardInfo, at: DateTime<Local>) -> String {
+    naming::render(
+        &job.folder_template,
+        &naming::Fields { project: &job.project, card_label: &card.label, camera: card.model.as_deref().unwrap_or(""), at },
+    )
 }
 
 fn unique_dir(base: &Path, name: &str) -> PathBuf {
@@ -345,8 +341,11 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
             (dirs, name.clone())
         }
         None => {
-            let name = folder_name(&job.project, &inv.card.label, started);
-            (job.destinations.iter().map(|d| unique_dir(d, &name)).collect(), name)
+            let name = folder_name(job, &inv.card, started);
+            let dirs: Vec<PathBuf> = job.destinations.iter().map(|d| unique_dir(d, &name)).collect();
+            // the name actually used ("…_2" when the folder already existed)
+            let used = dirs.first().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+            (dirs, used)
         }
     };
     let mut taken = HashSet::new();
@@ -527,7 +526,7 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
     for (d, rec) in dest_dirs.iter().zip(records.iter_mut()).filter(|_| !nothing) {
         if !rec_files.is_empty() {
             rec.sessions.push(history::Session { n: session, date: started, level, verified_at: None, files: rec_files.clone() });
-            if let Err(e) = history::save(d, rec) {
+            if let Err(e) = history::save(d, rec, tr(lg, "dir_aux")) {
                 emit(Event::Log { level: "error".into(), message: fill(tr(lg, "err_report"), &[("p", d.display().to_string()), ("e", e)]) });
             }
         }
@@ -886,6 +885,25 @@ fn parse_mhl(txt: &str) -> Result<Vec<MhlEntry>, String> {
     Ok(out)
 }
 
+fn rel_string(p: &Path) -> String {
+    p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
+}
+
+/// A path from an MHL list (relative to the list's folder `dir`) as a path in the copy folder.
+fn resolve_rel(dir: &str, file: &str) -> String {
+    let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in file.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
 /// Result of a re-verification.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReverifyReport {
@@ -920,13 +938,25 @@ pub fn reverify_folder(folder: &Path, lang: &str, cancel: &AtomicBool, emit: &mu
     let lg = lang;
     let started = Local::now();
     let t0 = Instant::now();
-    let mut mhls: Vec<PathBuf> = fs::read_dir(folder)
-        .map_err(|e| format!("{} : {e}", folder.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mhl")))
-        .collect();
-    mhls.sort();
+    // lists at the top of the copy (older copies) and in its "not footage" folder
+    let list_mhls = |dir: &Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mhl")))
+            .collect();
+        v.sort();
+        v
+    };
+    if !folder.is_dir() {
+        return Err(format!("{} : {}", folder.display(), tr(lg, "err_missing")));
+    }
+    let mut mhls = list_mhls(folder);
+    for a in history::AUX_DIRS {
+        mhls.extend(list_mhls(&folder.join(a)));
+    }
     if mhls.is_empty() {
         return Err(fill(tr(lg, "err_no_mhl"), &[("p", folder.display().to_string())]));
     }
@@ -934,7 +964,9 @@ pub fn reverify_folder(folder: &Path, lang: &str, cancel: &AtomicBool, emit: &mu
     let mut entries: Vec<MhlEntry> = vec![];
     for m in &mhls {
         let txt = fs::read_to_string(m).map_err(|e| format!("{} : {e}", m.display()))?;
-        for e in parse_mhl(&txt)? {
+        let list_dir = m.parent().and_then(|p| p.strip_prefix(folder).ok()).map(rel_string).unwrap_or_default();
+        for mut e in parse_mhl(&txt)? {
+            e.rel = resolve_rel(&list_dir, &e.rel);
             entries.retain(|x| x.rel != e.rel);
             entries.push(e);
         }
@@ -1052,13 +1084,15 @@ pub fn reverify_folder(folder: &Path, lang: &str, cancel: &AtomicBool, emit: &mu
                 continue;
             }
             let Ok(rel) = w.path().strip_prefix(folder) else { continue };
-            let rel = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+            let rel = rel_string(rel);
             let name = rel.rsplit('/').next().unwrap_or(&rel);
-            // our own files: the record, and the lists and reports named after the folder
+            // our own files: the record, the lists and the reports, at the top or in the "not footage" folder
             let low = name.to_ascii_lowercase();
-            let ours = !rel.contains('/')
+            let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            let ours = (parent.is_empty() || history::is_aux_dir(parent))
                 && (name.starts_with(history::RECORD_FILE)
-                    || (low.starts_with(&stem) && (low.ends_with(".mhl") || low.ends_with(".html"))));
+                    || low.ends_with(".mhl")
+                    || (low.ends_with(".html") && (parent.is_empty() && low.starts_with(&stem) || !parent.is_empty())));
             if !listed.contains(&rel.to_ascii_lowercase()) && !ours && !plan::is_junk(name) {
                 extra.push(rel);
             }
@@ -1108,7 +1142,7 @@ pub fn reverify_folder(folder: &Path, lang: &str, cancel: &AtomicBool, emit: &mu
         if let Some(mut rec) = history::load(folder) {
             let now = Local::now();
             rec.sessions.iter_mut().for_each(|s| s.verified_at = Some(now));
-            let _ = history::save(folder, &rec);
+            let _ = history::save(folder, &rec, tr(lg, "dir_aux"));
         }
     }
     // a read-only disk is not an error for the verification itself

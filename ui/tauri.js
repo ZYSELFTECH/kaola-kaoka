@@ -110,6 +110,7 @@ function tauriBackend() {
       skip_files: job.append_to && lastDup && lastDup.folder === job.append_to ? lastDup.other_files : [],
       only_items: retry ? job.items : null,
       append_to: job.append_to || null,
+      folder_template: job.folder_template || undefined,
     };
   }
 

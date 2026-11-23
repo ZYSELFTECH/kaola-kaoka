@@ -37,10 +37,6 @@ function fmtDate(iso) {
   return `${t("months", { m: d.getMonth() + 1, d: d.getDate() })} ${hm}`;
 }
 
-function sanitize(s) {
-  return String(s).trim().replace(/[\\/:*?"<>|\s]+/g, "_").replace(/^_+|_+$/g, "");
-}
-
 const store = {
   get(k, dflt) {
     try {
@@ -64,7 +60,8 @@ const ICON = {
 
 // ------------------------------------------------------------------ state
 
-const DEFAULT_SETTINGS = { dup: "ask", verify: "fast", split: true };
+const NAME_TEMPLATE = "{日期}_{项目}_{卡名}";
+const DEFAULT_SETTINGS = { dup: "ask", verify: "fast", split: true, naming: NAME_TEMPLATE };
 
 const S = {
   cards: [],
@@ -105,11 +102,72 @@ function neededBytes() {
   return base + (S.filter === "all" ? c.other.bytes : 0);
 }
 
-function folderName() {
+// ------------------------------------------------------------------ folder name template
+// Same rules as core/src/naming.rs (the engine names the folder; this is the preview).
+
+const NAME_FIELDS = [
+  ["日期", "date"],
+  ["短日期", "shortdate"],
+  ["时间", "time"],
+  ["项目", "project"],
+  ["卡名", "card"],
+  ["卷号", "reel"],
+  ["机型", "camera"],
+];
+const NAME_SEPARATORS = "_- .";
+
+const cleanValue = (s) => String(s || "").trim().replace(/[^\p{L}\p{N}_-]/gu, "_").replace(/^_+|_+$/g, "");
+const cleanLiteral = (s) => s.replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, "_");
+const reelOf = (label) => (/^[A-Za-z][0-9]{3}/.test(label) ? label.slice(0, 4).toUpperCase() : "");
+
+function nameField(name, f) {
+  const p2 = (n) => String(n).padStart(2, "0");
+  const d = f.at;
+  switch (name.trim()) {
+    case "日期": case "date": return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+    case "短日期": case "shortdate": return `${p2(d.getFullYear() % 100)}${p2(d.getMonth() + 1)}${p2(d.getDate())}`;
+    case "时间": case "time": return `${p2(d.getHours())}${p2(d.getMinutes())}`;
+    case "项目": case "project": return cleanValue(f.project);
+    case "卡名": case "card": return cleanValue(f.card);
+    case "卷号": case "reel": return reelOf(cleanValue(f.card));
+    case "机型": case "camera": return cleanValue(f.camera);
+    default: return null;
+  }
+}
+
+function renderName(template, f) {
+  const tpl = template && template.trim() ? template : NAME_TEMPLATE;
+  const pieces = [];
+  let last = 0;
+  for (const m of tpl.matchAll(/\{([^}]*)\}/g)) {
+    if (m.index > last) pieces.push({ text: tpl.slice(last, m.index) });
+    const v = nameField(m[1], f);
+    pieces.push(v === null ? { text: m[0] } : { field: v });
+    last = m.index + m[0].length;
+  }
+  if (last < tpl.length) pieces.push({ text: tpl.slice(last) });
+  const isSep = (p) => p.keep && p.text !== undefined && p.text.length > 0 && [...p.text].every((c) => NAME_SEPARATORS.includes(c));
+  pieces.forEach((p) => (p.keep = true));
+  pieces.forEach((p, i) => {
+    if (p.field !== "") return;
+    p.keep = false;
+    if (pieces[i + 1] && isSep(pieces[i + 1])) pieces[i + 1].keep = false;
+    else if (pieces[i - 1] && isSep(pieces[i - 1])) pieces[i - 1].keep = false;
+  });
+  let name = pieces
+    .filter((p) => p.keep)
+    .map((p) => (p.text !== undefined ? cleanLiteral(p.text) : p.field))
+    .join("");
+  const edge = /^[_\-\s.]+|[_\-\s.]+$/g;
+  name = name.replace(edge, "");
+  const enc = new TextEncoder();
+  while (enc.encode(name).length > 160) name = [...name].slice(0, -1).join("").replace(edge, "");
+  return name || cleanValue(f.card) || "kaola";
+}
+
+function folderName(template = S.settings.naming) {
   const c = card();
-  const d = new Date();
-  const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  return [date, sanitize(S.project), c ? sanitize(c.label) : ""].filter(Boolean).join("_");
+  return renderName(template, { project: S.project, card: c?.label || "A003C9X2", camera: c ? c.model : "FX5", at: new Date() });
 }
 
 const busy = () => S.phase === "running" || S.phase === "reverifying";
@@ -465,6 +523,7 @@ async function start() {
     dest: S.dest.path,
     project: S.project,
     folder_name: folderName(),
+    folder_template: S.settings.naming,
     verify: S.verify,
     split: S.settings.split,
     skip: [],
@@ -679,6 +738,13 @@ function openSettings() {
       <div class="row"><span class="k">${t("set_verify")}</span>${seg("verify", [["fast", t("fast")], ["full", t("full")]])}</div>
       <div class="row"><span class="k">${t("set_split")}</span>${seg("split", [["true", t("set_split_on")], ["false", t("set_split_off")]])}</div>
     </div>
+    <div class="section-label">${t("set_naming")}</div>
+    <div class="rows naming">
+      <input class="field mono" id="tpl" value="${esc(S.settings.naming)}" spellcheck="false" autocomplete="off">
+      <div class="tokens">${NAME_FIELDS.map(([zh]) => `<button class="token" data-tok="${zh}">${zh}</button>`).join("")}</div>
+      <div class="row"><span class="k">${t("set_naming_preview")}</span><span class="v mono grow" id="tplPreview"></span>
+        <button class="btn quiet small" data-a="tplReset">${t("set_naming_reset")}</button></div>
+    </div>
     <div class="section-label">${t("about")}</div>
     <div class="rows">
       <div class="row"><span class="k">${t("app")}</span><span class="v num">${t("version", { v: VERSION })}</span></div>
@@ -687,7 +753,7 @@ function openSettings() {
     <div class="actions">
       <button class="btn quiet left" data-a="license">${t("license")}</button>
       <button class="btn primary" data-a="close">${t("close")}</button>
-    </div>`);
+    </div>`, { wide: true });
   root.querySelectorAll(".seg[data-key]").forEach((g) => {
     g.querySelectorAll("button").forEach((b) => (b.onclick = () => {
       const key = g.dataset.key;
@@ -701,6 +767,30 @@ function openSettings() {
       }
     }));
   });
+  const tpl = root.querySelector("#tpl");
+  const preview = root.querySelector("#tplPreview");
+  const saveTpl = () => {
+    S.settings.naming = tpl.value;
+    store.set("settings", S.settings);
+    preview.textContent = folderName();
+    preview.title = preview.textContent;
+    updateFolderName();
+  };
+  tpl.oninput = saveTpl;
+  root.querySelectorAll(".token").forEach((b) => (b.onclick = () => {
+    const ins = `{${b.dataset.tok}}`;
+    const a = tpl.selectionStart ?? tpl.value.length;
+    const z = tpl.selectionEnd ?? a;
+    tpl.value = tpl.value.slice(0, a) + ins + tpl.value.slice(z);
+    tpl.focus();
+    tpl.setSelectionRange(a + ins.length, a + ins.length);
+    saveTpl();
+  }));
+  root.querySelector('[data-a="tplReset"]').onclick = () => {
+    tpl.value = NAME_TEMPLATE;
+    saveTpl();
+  };
+  saveTpl();
   root.querySelector('[data-a="license"]').onclick = () => api.openLicense();
   root.querySelector('[data-a="close"]').onclick = () => close();
 }

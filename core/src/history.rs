@@ -68,17 +68,49 @@ impl Record {
     }
 }
 
+/// Names of the folder that holds everything that is not footage (record, checksum lists,
+/// reports, clip sidecars), in every interface language. Copies made before this folder existed
+/// keep those files at the top of the copy folder; both places are read.
+pub const AUX_DIRS: &[&str] = &["_附属文件", "_Extras"];
+
+/// Is this top-level folder of a copy our "not footage" folder?
+pub fn is_aux_dir(name: &str) -> bool {
+    AUX_DIRS.iter().any(|a| a.eq_ignore_ascii_case(name))
+}
+
+/// The copy's "not footage" folder: the one already there, else `preferred` (not created).
+pub fn aux_dir(folder: &Path, preferred: &str) -> PathBuf {
+    AUX_DIRS
+        .iter()
+        .map(|a| folder.join(a))
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| folder.join(preferred))
+}
+
+/// Where the record of a copy folder is, if it has one.
+pub fn record_path(folder: &Path) -> Option<PathBuf> {
+    AUX_DIRS
+        .iter()
+        .map(|a| folder.join(a).join(RECORD_FILE))
+        .chain(std::iter::once(folder.join(RECORD_FILE)))
+        .find(|p| p.is_file())
+}
+
 pub fn load(folder: &Path) -> Option<Record> {
-    let txt = fs::read_to_string(folder.join(RECORD_FILE)).ok()?;
+    let txt = fs::read_to_string(record_path(folder)?).ok()?;
     serde_json::from_str(&txt).ok()
 }
 
-/// Writes the record next to the copy (atomically: temp file then rename).
-pub fn save(folder: &Path, rec: &Record) -> Result<(), String> {
+/// Writes the record where it already is, else into the "not footage" folder
+/// (atomically: temp file then rename).
+pub fn save(folder: &Path, rec: &Record, aux_name: &str) -> Result<(), String> {
+    let path = record_path(folder).unwrap_or_else(|| aux_dir(folder, aux_name).join(RECORD_FILE));
+    let dir = path.parent().unwrap_or(folder);
+    fs::create_dir_all(dir).map_err(|e| format!("{} : {e}", dir.display()))?;
     let data = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
-    let tmp = folder.join(format!("{RECORD_FILE}.tmp"));
+    let tmp = dir.join(format!("{RECORD_FILE}.tmp"));
     fs::write(&tmp, data).map_err(|e| format!("{} : {e}", tmp.display()))?;
-    fs::rename(&tmp, folder.join(RECORD_FILE)).map_err(|e| format!("{} : {e}", folder.display()))
+    fs::rename(&tmp, &path).map_err(|e| format!("{} : {e}", path.display()))
 }
 
 #[derive(Debug, Clone, Serialize)]
