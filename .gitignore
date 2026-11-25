@@ -6,3 +6,4 @@ testdata/out/
 ui/dev/recordings/
 测试素材文件夹/
 .DS_Store
+vendor/
