@@ -1,0 +1,228 @@
+/* 考拉考卡 redesign draft, round 2 (2026-11-23). Loaded after ui/style.css; not part of the app yet.
+   Light keeps the original white-on-cool-grey ground; dark is neutral charcoal with white text.
+   Surfaces are layered (desk < panel < control), each level a little lighter. Orange is one vivid
+   tone with fine grain, a pale rim and a halo; green is emerald. */
+
+:root, [data-theme="light"] {
+  --desk: #f1f2f4;
+  --panel: #fefefe;
+  --panel-bg: #fefefe;
+  --inset: #f6f6f7;
+  --limestone: #ebebed;
+  --line: #e6e6e8;
+  --ink: #231f20;
+  --body: #4a4b50;
+  --muted: #6b6c71;
+  --faint: #87888d;
+  --accent: #ff6418;
+  --accent-light: #ff9a5c;
+  --accent-deep: #f2580c;
+  --accent-strong: #c2470a;
+  --shade: #fff1e8;
+  --shade-light: #ffe4d2;
+  --danger: #b91c1c;
+  --danger-tint: #fbeaea;
+  --warning: #8a5a00;
+  --warning-tint: #fbf1dc;
+  --success: #12905a;
+  --success-light: #5fe3a6;
+  --success-bar: #34c27f;
+  --success-tint: #e1f7ec;
+  --used: rgba(35, 31, 32, 0.28);
+  --hair: rgba(35, 31, 32, 0.08);
+  --track: rgba(35, 31, 32, 0.06);
+  --hover: rgba(35, 31, 32, 0.045);
+  --sunk: inset 0 1px 2px rgba(35, 31, 32, 0.06);
+  --raise: 0 0 0 1px rgba(35, 31, 32, 0.04), 0 1px 2px rgba(0, 0, 0, 0.05), 0 12px 30px -14px rgba(0, 0, 0, 0.14);
+  --float: 0 0 0 1px rgba(35, 31, 32, 0.06), 0 24px 60px -12px rgba(0, 0, 0, 0.28);
+  --ctl-bg: linear-gradient(180deg, #ffffff, #f6f6f8);
+  --ctl-bg-hover: linear-gradient(180deg, #ffffff, #fbfbfc);
+  --ctl-shadow: inset 0 1px 0 #fff, 0 0 0 1px rgba(35, 31, 32, 0.09), 0 1px 2px rgba(0, 0, 0, 0.06),
+                0 5px 12px -5px rgba(0, 0, 0, 0.12);
+  --glow: 0 0 14px rgba(255, 100, 24, 0.38), 0 8px 22px -6px rgba(255, 100, 24, 0.5);
+  --pick-bg: #231f20;
+  --pick-fg: #ffffff;
+  --img-edge: rgba(0, 0, 0, 0.1);
+  --scrim: rgba(35, 31, 32, 0.2);
+  --toast: rgba(35, 31, 32, 0.92);
+  --scroll: rgba(35, 31, 32, 0.16);
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.4' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1.6 -0.55'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --desk: #08080a;
+  --panel: #222328;
+  --panel-bg: linear-gradient(180deg, #26272c, #212227);
+  --inset: #1a1b1f;
+  --limestone: #303137;
+  --line: #3b3c43;
+  --ink: #ffffff;
+  --body: #e6e6ea;
+  --muted: #a3a4ac;
+  --faint: #74757d;
+  --accent: #ff6418;
+  --accent-light: #ff9a5c;
+  --accent-deep: #ff6418;
+  --accent-strong: #ff9458;
+  --shade: #40261a;
+  --shade-light: #523021;
+  --danger: #ff6b5e;
+  --danger-tint: #3f1f1d;
+  --warning: #f2b866;
+  --warning-tint: #3a2e17;
+  --success: #3ecf8e;
+  --success-light: #7be7b6;
+  --success-bar: #3ecf8e;
+  --success-tint: #163828;
+  --used: rgba(255, 255, 255, 0.26);
+  --hair: rgba(255, 255, 255, 0.08);
+  --track: rgba(255, 255, 255, 0.07);
+  --hover: rgba(255, 255, 255, 0.06);
+  --sunk: inset 0 1px 2px rgba(0, 0, 0, 0.4);
+  --raise: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(255, 255, 255, 0.03),
+           0 18px 40px -18px rgba(0, 0, 0, 0.8);
+  --float: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 24px 60px -12px rgba(0, 0, 0, 0.85);
+  --ctl-bg: linear-gradient(180deg, #36373d, #2c2d32);
+  --ctl-bg-hover: linear-gradient(180deg, #3f4046, #333439);
+  --ctl-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 0 0 1px rgba(255, 255, 255, 0.07),
+                0 1px 2px rgba(0, 0, 0, 0.45), 0 8px 16px -8px rgba(0, 0, 0, 0.6);
+  --glow: 0 0 22px rgba(255, 100, 24, 0.55), 0 8px 26px -4px rgba(255, 100, 24, 0.55);
+  --pick-bg: #ffffff;
+  --pick-fg: #1a1b1f;
+  --img-edge: rgba(255, 255, 255, 0.1);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --toast: rgba(58, 59, 66, 0.96);
+  --scroll: rgba(255, 255, 255, 0.16);
+  color-scheme: dark;
+}
+
+body { background: var(--desk); }
+
+/* ---------------------------------------------------------------- shell */
+
+.app { grid-template-rows: 50px 1fr auto; }
+.titlebar { background: transparent; border-bottom: 0; padding: 0 16px 0 18px; }
+.brand { gap: 9px; font-size: 14px; letter-spacing: 0.01em; }
+.brand-mark { width: 24px; height: 24px; border-radius: 6px; overflow: hidden; background: none; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); }
+.brand-mark svg { width: 24px; height: 24px; display: block; }
+
+.panel { background: var(--panel-bg); border-radius: 16px; box-shadow: var(--raise); }
+
+/* ---------------------------------------------------------------- buttons */
+
+.btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow);
+  color: var(--ink);
+  transition-property: background, box-shadow, scale, color;
+  transition-duration: 0.15s;
+  transition-timing-function: ease-out;
+}
+.btn:hover:not(:disabled) { background: var(--ctl-bg-hover); }
+.btn:active:not(:disabled) { transform: none; scale: 0.96; }
+.btn:disabled { opacity: 0.45; }
+.btn.quiet { background: transparent; box-shadow: none; color: var(--body); }
+.btn.quiet:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.btn.small { height: 28px; border-radius: 9px; }
+.btn.danger { color: var(--danger); }
+
+/* primary: one vivid orange, fine grain, a pale rim, and a halo on the surface below */
+.btn.primary {
+  height: 38px;
+  padding: 0 22px;
+  border-radius: 12px;
+  font-size: 14px;
+  color: #fff;
+  text-shadow: none;
+  background: var(--grain), linear-gradient(180deg, #ff7024, #ff5a0c);
+  background-blend-mode: overlay, normal;
+  box-shadow: inset 0 0 0 1.5px rgba(255, 205, 172, 0.8), var(--glow);
+}
+.btn.primary:hover:not(:disabled) {
+  background: var(--grain), linear-gradient(180deg, #ff7c36, #ff6418);
+  background-blend-mode: overlay, normal;
+}
+.btn.primary:active:not(:disabled) {
+  background: var(--grain), linear-gradient(180deg, #f2580c, #ea5208);
+  background-blend-mode: overlay, normal;
+}
+.btn.primary:disabled {
+  opacity: 1;
+  color: var(--faint);
+  background: var(--limestone);
+  box-shadow: inset 0 0 0 1px var(--hair);
+}
+
+.icon-btn {
+  width: 34px; height: 34px;
+  border: 1px solid transparent; border-radius: 10px;
+  background: var(--ctl-bg);
+  box-shadow: var(--ctl-shadow);
+  color: var(--body);
+  transition: background 0.15s ease-out, scale 0.15s ease-out, color 0.15s ease-out;
+}
+.icon-btn:hover { background: var(--ctl-bg-hover); color: var(--ink); }
+.icon-btn:active { scale: 0.96; }
+.icon-btn svg { width: 18px; height: 18px; }
+
+.seg { padding: 3px; border-radius: 10px; background: var(--track); box-shadow: var(--sunk); }
+.seg button { height: 26px; padding: 0 11px; border-radius: 7.5px; }
+.seg button.on { background: var(--ctl-bg); color: var(--ink); box-shadow: var(--ctl-shadow); }
+.seg button.on .count { color: var(--accent-strong); }
+
+.field {
+  height: 34px;
+  background: var(--inset);
+  box-shadow: var(--sunk), inset 0 0 0 1px var(--hair);
+  color: var(--ink);
+}
+.field:focus { background: var(--panel); box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 5px rgba(255, 100, 24, 0.16); }
+
+/* ---------------------------------------------------------------- source / destination */
+
+.card-pill { background: var(--inset); box-shadow: inset 0 0 0 1px var(--hair); }
+.card-pill.on { background: var(--shade); color: var(--accent-strong); box-shadow: inset 0 0 0 1px rgba(255, 100, 24, 0.25); }
+.empty { border-radius: 12px; box-shadow: var(--sunk); }
+.meter { height: 6px; border-radius: 3px; box-shadow: var(--sunk); }
+.meter i { background: var(--used); }
+.meter i.need { background: linear-gradient(90deg, var(--accent-light), var(--accent)); }
+.folder-chip { box-shadow: inset 0 0 0 1px var(--hair); }
+
+/* ---------------------------------------------------------------- clip grid */
+
+.group-head .pick { background: var(--pick-bg); color: var(--pick-fg); }
+.thumb .pick { background: var(--pick-bg); color: var(--pick-fg); box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.85), 0 2px 6px rgba(0, 0, 0, 0.3); }
+[data-theme="dark"] .thumb .pick { box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.5); }
+.grid::-webkit-scrollbar-thumb { background: var(--scroll); border: 3px solid transparent; background-clip: padding-box; }
+.thumb { border-radius: 11px; }
+.thumb::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  box-shadow: inset 0 0 0 1px var(--img-edge);
+}
+.thumb .bar i { box-shadow: 0 0 8px rgba(255, 100, 24, 0.8); }
+[data-theme="dark"] .badge.skipped { background: rgba(34, 35, 40, 0.92); }
+
+/* ---------------------------------------------------------------- dock */
+
+/* the bar is clipped by the panel itself, so it follows the rounded corners */
+.dock { height: 66px; padding: 0 14px 0 16px; overflow: hidden; }
+.progress { border-radius: 0; }
+.progress i { box-shadow: 0 0 12px rgba(255, 100, 24, 0.7); }
+.progress.verify i { background: linear-gradient(90deg, var(--success-light), var(--success-bar)); box-shadow: 0 0 12px rgba(62, 207, 142, 0.6); }
+.phase.verify .dot { background: var(--success-bar); }
+.phase .dot { box-shadow: 0 0 0 3px rgba(255, 100, 24, 0.18), 0 0 10px rgba(255, 100, 24, 0.6); }
+.phase.verify .dot { box-shadow: 0 0 0 3px rgba(62, 207, 142, 0.18), 0 0 10px rgba(62, 207, 142, 0.6); }
+
+/* ---------------------------------------------------------------- sheets */
+
+.scrim { background: var(--scrim); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.sheet { background: var(--panel-bg); border-radius: 18px; box-shadow: var(--float); overscroll-behavior: contain; }
+.sheet .rows { box-shadow: var(--sunk); }
+.token { background: var(--ctl-bg); box-shadow: var(--ctl-shadow); color: var(--body); }
+.token:hover { background: var(--ctl-bg-hover); }
+.toast { background: var(--toast); color: #fff; }

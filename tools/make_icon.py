@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Draws the 考拉考卡 app icon (1024x1024 PNG) without any image library.
 
-An orange rounded square (insblocks accent gradient) with a white memory card and a check mark:
-the card was copied and verified. Shapes are drawn with signed distances for smooth edges.
+Three memory cards fanned on a charcoal tile (the 白卡 logo, ui/img/logo.svg), flat colours.
+The geometry is the logo's own 256-unit drawing, scaled onto the macOS icon tile (824 px at 100,100).
+Shapes are drawn with signed distances for smooth edges.
 
     python3 -I tools/make_icon.py src-tauri/icon-source.png
     cargo tauri icon src-tauri/icon-source.png
@@ -27,37 +28,6 @@ def sd_round_rect(x, y, cx, cy, hw, hh, r):
     return math.hypot(ox, oy) + min(max(qx, qy), 0.0) - r
 
 
-def sd_convex(x, y, pts):
-    """Signed distance to a convex polygon given clockwise (screen coords): max of edge distances."""
-    d = -1e9
-    n = len(pts)
-    for i in range(n):
-        x1, y1 = pts[i]
-        x2, y2 = pts[(i + 1) % n]
-        ex, ey = x2 - x1, y2 - y1
-        length = math.hypot(ex, ey)
-        # outward normal for clockwise points in screen space (y down)
-        nx, ny = ey / length, -ex / length
-        d = max(d, (x - x1) * nx + (y - y1) * ny)
-    return d
-
-
-def sd_convex_rounded(x, y, pts):
-    """Exact distance outside a convex polygon (distance to its edges), negative inside."""
-    inside = sd_convex(x, y, pts)
-    if inside <= 0:
-        return inside
-    n = len(pts)
-    return min(sd_segment(x, y, *pts[i], *pts[(i + 1) % n], 0) for i in range(n))
-
-
-def sd_segment(x, y, ax, ay, bx, by, r):
-    px, py = x - ax, y - ay
-    vx, vy = bx - ax, by - ay
-    t = clamp((px * vx + py * vy) / (vx * vx + vy * vy))
-    return math.hypot(px - vx * t, py - vy * t) - r
-
-
 def cover(d):
     return clamp(0.5 - d)
 
@@ -66,43 +36,45 @@ def lerp(a, b, t):
     return tuple(a[i] + (b[i] - a[i]) * t for i in range(len(a)))
 
 
-TOP = (247, 146, 46)
-BOTTOM = (218, 82, 10)
-WHITE = (255, 255, 255)
-ACCENT = (234, 95, 16)
+def hex_rgb(h):
+    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
 
-# the card outline inset by CARD_R, then grown back by CARD_R: rounded corners
-# (outer shape: (352,286) (604,286) (672,354) (672,738) (352,738), clockwise, clipped corner)
-CARD_R = 18
-CARD = [(370, 304), (596.5, 304), (654, 361.5), (654, 720), (370, 720)]
-NOTCHES = [(408 + k * 52, 286, 22, 92) for k in range(3)]  # x, top, width, height
-CHECK = [(424, 560), (498, 634), (614, 494)]
+
+TILE = hex_rgb("#2a2a31")
+PIN = hex_rgb("#f3c3a0")
+# (rotation in degrees about (155, 310), colour), back to front; each card is then moved by (100, 80)
+CARDS = [(-20, hex_rgb("#e0671c")), (-9, hex_rgb("#f7bd92")), (3, hex_rgb("#ffffff"))]
+PINS = [(42 + i * 20, 18, 11, 32) for i in range(5)]  # x, y, width, height on the front card
+SCALE = 824 / 256  # logo units -> icon pixels
+
+
+def sd_card(x, y):
+    """A 150 x 220 card, corners rounded 12, top-left corner cut at 30, drawn with a 6-unit stroke."""
+    box = sd_round_rect(x, y, 75, 110, 75, 110, 12)
+    cut = (30 - (x + y)) / math.sqrt(2)
+    return max(box, cut) - 3
+
+
+def to_card(u, v, deg):
+    """Logo point -> the card's own coordinates (inverse of rotate(deg 155 310) translate(100 80))."""
+    a = math.radians(-deg)
+    dx, dy = u - 155, v - 310
+    return (dx * math.cos(a) - dy * math.sin(a) + 155 - 100, dx * math.sin(a) + dy * math.cos(a) + 310 - 80)
 
 
 def pixel(x, y):
-    # base tile
-    d_tile = sd_round_rect(x, y, 512, 512, 412, 412, 186)
-    a_tile = cover(d_tile)
+    a_tile = cover(sd_round_rect(x, y, 512, 512, 412, 412, 186))
     if a_tile == 0:
         return (0, 0, 0, 0)
-    t = clamp((y - 100) / 824)
-    col = lerp(TOP, BOTTOM, t)
-    # soft top sheen
-    sheen = clamp(1 - (y - 100) / 360) * 0.10
-    col = lerp(col, WHITE, sheen)
-    # card body (rounded by shrinking and growing)
-    d_card = sd_convex_rounded(x, y, CARD) - CARD_R
-    a_card = cover(d_card)
-    for nx, ny, nw, nh in NOTCHES:
-        d_n = sd_round_rect(x, y, nx + nw / 2, ny + nh / 2, nw / 2, nh / 2, 6)
-        a_card = min(a_card, 1 - cover(d_n))
-    col = lerp(col, WHITE, a_card)
-    # check mark on the card
-    d_check = min(
-        sd_segment(x, y, *CHECK[0], *CHECK[1], 22),
-        sd_segment(x, y, *CHECK[1], *CHECK[2], 22),
-    )
-    col = lerp(col, ACCENT, cover(d_check) * a_card)
+    u, v = (x - 100) / SCALE, (y - 100) / SCALE
+    col = TILE
+    for i, (deg, fill) in enumerate(CARDS):
+        cx, cy = to_card(u, v, deg)
+        col = lerp(col, fill, cover(sd_card(cx, cy) * SCALE))
+        if i == len(CARDS) - 1:
+            for px, py, pw, ph in PINS:
+                d = sd_round_rect(cx, cy, px + pw / 2, py + ph / 2, pw / 2, ph / 2, pw / 2)
+                col = lerp(col, PIN, cover(d * SCALE))
     return (round(col[0]), round(col[1]), round(col[2]), round(255 * a_tile))
 
 

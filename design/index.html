@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>考拉考卡 界面设计稿</title>
+<link rel="stylesheet" href="../ui/style.css">
+<link rel="stylesheet" href="theme.css">
+<style>
+  html, body { height: auto; }
+  body { overflow: auto; user-select: text; -webkit-user-select: text; padding: 28px 28px 80px; }
+  .board { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 44px; }
+  h1 { margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.01em; }
+  h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; margin-bottom: 16px; }
+  .bar .lab { font-size: 12px; font-weight: 600; color: var(--muted); margin-right: -12px; }
+  .cap { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 8px 2px; }
+
+  /* live windows */
+  .wins { display: flex; flex-direction: column; gap: 26px; }
+  .win { position: relative; width: 100%; aspect-ratio: 1180 / 780; border-radius: 12px; overflow: hidden;
+         box-shadow: 0 0 0 1px rgba(0,0,0,.18), 0 30px 70px -20px rgba(40,20,5,.45); background: #111; }
+  .win iframe { position: absolute; left: 0; top: 0; width: 1180px; height: 780px; border: 0; transform-origin: 0 0; }
+  .lights { position: absolute; left: 0; top: 0; display: flex; gap: 8px; padding: 19px 0 0 20px; pointer-events: none; transform-origin: 0 0; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.2); }
+
+  /* control sheets */
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 900px) { .pair { grid-template-columns: 1fr; } }
+  .stage { border-radius: 20px; padding: 22px; background: var(--desk); color: var(--ink);
+           box-shadow: 0 0 0 1px rgba(0,0,0,.08); display: flex; flex-direction: column; gap: 14px; }
+  .stage .panel { padding: 16px 18px; display: flex; flex-direction: column; gap: 16px; }
+  .stage .dock { margin: 0; padding: 0 14px 0 16px; flex-direction: row; gap: 12px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .row .k { width: 52px; flex: none; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .opt { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .opt small { font-size: 11px; color: var(--muted); }
+  .badge { height: 20px; padding: 0 8px 0 6px; border-radius: 999px; font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 3px; }
+  .levels { display: flex; align-items: stretch; height: 74px; }
+  .lv { flex: 1; border-radius: 14px; margin-left: -18px; display: flex; align-items: flex-end; padding: 8px 12px; font-size: 11px; color: var(--muted); }
+  .lv:first-child { margin-left: 0; }
+
+  /* logos */
+  .logos { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+  @media (max-width: 900px) { .logos { grid-template-columns: 1fr; } }
+  .logo-card { padding: 22px; display: flex; flex-direction: column; gap: 16px; }
+  .logo-card .name { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .logo-card .idea { color: var(--muted); font-size: 12px; margin-top: -10px; }
+  .rec { font-size: 11px; font-weight: 600; color: var(--accent-strong); background: var(--shade); border-radius: 999px; padding: 2px 8px; }
+  .appicon { flex: none; overflow: hidden; box-shadow: 0 10px 24px -8px rgba(0,0,0,.45); }
+  .appicon svg { width: 100%; height: 100%; display: block; }
+  .sizes { display: flex; align-items: flex-end; gap: 18px; }
+  .strips { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .strip { height: 96px; border-radius: 12px; display: grid; place-items: center; }
+
+  /* palette */
+  .sw-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .sw { border-radius: 14px; overflow: hidden; background: var(--panel); box-shadow: var(--raise); }
+  .sw i { display: block; height: 64px; }
+  .sw div { padding: 8px 12px 10px; font-size: 12px; }
+  .sw b { display: block; font-weight: 600; }
+  .sw span { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="board">
+  <header>
+    <h1>考拉考卡 界面设计稿</h1>
+    <div class="sub">2026-11-23　第二版草案，尚未改动软件</div>
+  </header>
+
+  <section>
+    <h2>整窗</h2>
+    <div class="bar">
+      <span class="lab">Logo</span>
+      <div class="seg" id="logoSeg">
+        <button data-v="w" class="on">白卡</button><button data-v="o">橙卡</button>
+      </div>
+    </div>
+    <div class="wins">
+      <div><div class="cap">浅色</div><div class="win" data-theme-name="light"><iframe src="../ui/index.html" title="浅色"></iframe><div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div></div></div>
+      <div><div class="cap">深色</div><div class="win" data-theme-name="dark"><iframe src="../ui/index.html" title="深色"></iframe><div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div></div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>按钮与控件</h2>
+    <div class="pair" id="controls"></div>
+  </section>
+
+  <section>
+    <h2>Logo</h2>
+    <div class="logos" id="logos"></div>
+  </section>
+
+  <section>
+    <h2>配色</h2>
+    <div class="cap">浅色模式</div>
+    <div class="sw-grid" id="swatches"></div>
+    <div class="cap" style="margin-top:18px">深色模式</div>
+    <div class="sw-grid" id="swatchesDark"></div>
+  </section>
+</div>
+
+<script>
+"use strict";
+// App icon: three memory cards fanned on a charcoal tile. Flat colours only.
+const CARD = "M30 0H138A12 12 0 0 1 150 12V208A12 12 0 0 1 138 220H12A12 12 0 0 1 0 208V30Z";
+const LOGO_COLORS = { w: ["#e0671c", "#f7bd92", "#ffffff", "#f3c3a0"], o: ["#bb3322", "#e0671c", "#f7a444", "#d9731f"] };
+function logo(v) {
+  const [back, mid, front, pin] = LOGO_COLORS[v];
+  const card = (deg, fill, extra = "") => `<g transform="rotate(${deg} 155 310) translate(100 80)"><path d="${CARD}" fill="${fill}" stroke="${fill}" stroke-width="6" stroke-linejoin="round"/>${extra}</g>`;
+  const pins = [0, 1, 2, 3, 4].map((i) => `<rect x="${42 + i * 20}" y="18" width="11" height="32" rx="5.5" fill="${pin}"/>`).join("");
+  return `<svg viewBox="0 0 256 256"><rect width="256" height="256" fill="#2a2a31"/>${card(-20, back)}${card(-9, mid)}${card(3, front, pins)}</svg>`;
+}
+const GEAR = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>`;
+const CHECK = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="12" height="12"><path d="M2.5 6.2l2.4 2.4 4.6-5"/></svg>`;
+
+const state = { logo: "w" };
+
+// ---- live windows: the real interface (demo data) with the draft stylesheet on top
+function skin(win) {
+  const frame = win.querySelector("iframe");
+  const doc = frame.contentDocument;
+  if (!doc || !doc.head) return;
+  if (!doc.getElementById("draftTheme")) {
+    const link = doc.createElement("link");
+    link.id = "draftTheme"; link.rel = "stylesheet"; link.href = "../design/theme.css";
+    doc.head.append(link);
+  }
+  const root = doc.documentElement;
+  root.dataset.theme = win.dataset.themeName;
+  root.classList.add("in-app");
+  const mark = doc.querySelector(".brand-mark");
+  if (mark) mark.innerHTML = logo(state.logo);
+  const gear = doc.getElementById("settingsBtn");
+  if (gear) gear.innerHTML = GEAR;
+}
+function fit() {
+  document.querySelectorAll(".win").forEach((w) => {
+    const s = w.clientWidth / 1180;
+    w.querySelector("iframe").style.transform = `scale(${s})`;
+    w.querySelector(".lights").style.transform = `scale(${s})`;
+  });
+}
+document.querySelectorAll(".win").forEach((w) => {
+  const f = w.querySelector("iframe");
+  f.addEventListener("load", () => skin(w));
+  if (f.contentDocument && f.contentDocument.readyState === "complete") skin(w);
+});
+addEventListener("resize", fit);
+fit();
+
+function seg(id, key) {
+  const el = document.getElementById(id);
+  el.onclick = (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    state[key] = b.dataset.v;
+    el.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    document.querySelectorAll(".win").forEach(skin);
+  };
+}
+seg("logoSeg", "logo");
+
+// ---- control sheets, once per theme
+const controls = (theme, name) => `
+<div>
+  <div class="cap">${name}</div>
+  <div class="stage" data-theme="${theme}">
+    <div class="panel">
+      <div class="row"><span class="k">主按钮</span>
+        <button class="btn primary">开始拷贝</button>
+        <button class="btn primary" disabled>开始拷贝</button>
+      </div>
+      <div class="row"><span class="k">按钮</span>
+        <button class="btn">在访达中显示</button><button class="btn">补校验</button>
+        <button class="btn quiet">取消</button><button class="btn danger">停止</button>
+        <button class="icon-btn" aria-label="设置">${GEAR}</button>
+      </div>
+      <div class="row"><span class="k">选择</span>
+        <div class="seg"><button class="on">快速</button><button>严谨</button></div>
+        <div class="seg"><button class="on">全部<span class="count">30</span></button><button>视频<span class="count">24</span></button><button>照片<span class="count">6</span></button></div>
+        <div class="card-pills"><button class="card-pill on">A001C2UL</button><button class="card-pill">A002C7KQ</button></div>
+      </div>
+      <div class="row"><span class="k">输入</span>
+        <input class="field" placeholder="项目名">
+        <input class="field" value="Pura X View">
+      </div>
+      <div class="row"><span class="k">空间</span>
+        <div class="space"><div class="space-row"><span>需要 <b>13.9 GB</b></span><span>剩余 <b>879 GB</b></span></div>
+        <div class="meter"><i style="width:52%"></i><i class="need" style="width:9%"></i></div></div>
+      </div>
+      <div class="row"><span class="k">状态</span>
+        <span class="badge done">${CHECK}完成</span><span class="badge copying">拷贝中</span>
+        <span class="badge verifying">校验中</span><span class="badge error">出错</span>
+      </div>
+    </div>
+    <div class="panel dock">
+      <div class="progress"><i style="width:62%"></i></div>
+      <span class="phase"><span class="dot"></span>拷贝中</span>
+      <span class="stat num"><b>18</b> / 30</span>
+      <span class="stat num"><b>268</b> MB/s</span>
+      <span class="stat num">剩余 <b>0:21</b></span>
+      <span class="spacer"></span>
+      <button class="btn">取消</button>
+    </div>
+    <div class="panel dock">
+      <div class="progress verify"><i style="width:38%"></i></div>
+      <span class="phase verify"><span class="dot"></span>校验中</span>
+      <span class="stat num"><b>11</b> / 30</span>
+      <span class="spacer"></span>
+      <div class="result ok">${CHECK}已拷贝并校验</div>
+    </div>
+    <div class="levels">
+      <div class="lv" style="background:var(--desk);box-shadow:inset 0 0 0 1px var(--hair)">底</div>
+      <div class="lv" style="background:var(--panel-bg);box-shadow:var(--raise)">面板</div>
+      <div class="lv" style="background:var(--ctl-bg);box-shadow:var(--ctl-shadow)">控件</div>
+      <div class="lv" style="background:#ff6418;box-shadow:inset 0 0 0 1.5px rgba(255,205,172,.8),var(--glow);color:#fff">主按钮</div>
+    </div>
+  </div>
+</div>`;
+document.getElementById("controls").innerHTML = controls("light", "浅色") + controls("dark", "深色");
+
+// ---- logos
+const LOGOS = [["w", "白卡"], ["o", "橙卡"]];
+const icon = (k, px) => `<div class="appicon" style="width:${px}px;height:${px}px;border-radius:${Math.round(px * 0.225)}px">${logo(k)}</div>`;
+document.getElementById("logos").innerHTML = LOGOS.map(([k, name]) => `
+<div class="panel logo-card">
+  <div class="name">${name}</div>
+  <div class="sizes">${icon(k, 168)}${icon(k, 64)}${icon(k, 32)}${icon(k, 16)}</div>
+  <div class="strips">
+    <div class="strip" style="background:#f1f2f4;box-shadow:inset 0 0 0 1px rgba(0,0,0,.06)">${icon(k, 60)}</div>
+    <div class="strip" style="background:#08080a">${icon(k, 60)}</div>
+  </div>
+</div>`).join("");
+
+// ---- palette
+const sw = (list) => list.map(([hex, name, role]) => `<div class="sw"><i style="background:${hex}"></i><div><b>${name}</b><span>${hex.toUpperCase()}　${role}</span></div></div>`).join("");
+document.getElementById("swatches").innerHTML = sw([
+  ["#f1f2f4", "底", "窗口"],
+  ["#fefefe", "面板", "白"],
+  ["#231f20", "文字", "主要"],
+  ["#ff6418", "橙", "主按钮、进度"],
+  ["#34c27f", "绿", "完成、校验"],
+  ["#b91c1c", "红", "出错"],
+]);
+document.getElementById("swatchesDark").innerHTML = sw([
+  ["#08080a", "底", "窗口"],
+  ["#222328", "面板", "第二层"],
+  ["#2c2d32", "控件", "第三层"],
+  ["#ffffff", "文字", "主要"],
+  ["#ff6418", "橙", "主按钮、进度"],
+  ["#3ecf8e", "绿", "完成、校验"],
+  ["#ff6b5e", "红", "出错"],
+]);
+</script>
+</body>
+</html>

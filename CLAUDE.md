@@ -31,7 +31,7 @@
 - 基于 Bandua 改。拷出来摊平（所有片段文件放同一文件夹）；通常只拷到 1 个目标。2026-11-23 加了单条勾选：默认全选，可点单条、Shift 连选、按格式整组勾、全选／全不选；只勾了部分时引擎用 `only_items`，不拷「其他」文件，也不报未勾片段缺失。片段列表可切换按拍摄时间排或按格式分组（时间取主文件修改时间，`Item.time`）。
 - 校验三档：快速（默认，数据过 1 遍）、严谨（回读校验）、补校验（事后对已拷文件夹跑）。
 - 重复素材：默认提醒，由用户选「跳过重复的」或「全部重新拷」；设置里可开「只拷新增」自动跳过重复。旧文件永不覆盖。
-- 界面照 insblocks 风格（浅色、冷灰底、橙色只用于主按钮和进度），中文。
+- 界面（2026-11-23 重新设计，设计稿 `design/index.html`）：浅色是冷灰底白面板；深色跟随 Mac 系统外观，中性黑灰、白字。层级靠一层比一层亮加柔和阴影，不靠边框。橙色 #FF6418 只用于主按钮、选中和进度，主按钮是亮橙＋细颗粒＋浅色描边＋外圈光晕；完成和校验用翠绿。Logo 是深色底上三张扇形叠放的存储卡（「白卡」配色，纯色无渐变），文件 `ui/img/logo.svg`。中文。
 
 ## Bandua 代码审查（2026-11-22，v0.2.0，提交 79e7537）
 
@@ -57,12 +57,12 @@
 - 命令行：`target/debug/kaola-cli <卡> <目标> [--verify fast|full] [--only video|photo] [--skip-duplicates] [--json]`，以及 `--scan <卡>`、`--check-dups <卡> <目标>`、`--reverify <拷贝文件夹>`。样例输出放 `testdata/out/`（不进 git），预览用 `.claude/launch.json` 里的 `kaola-report-preview`。
 - 速度实测（2026-11-22，真卡 A001C2UL 13.85 GB → 内置硬盘，快速模式，各 4 次）：轮流读写平均约 268 MB/s，读写同时进行约 277 MB/s，差别在波动范围内，所以没采用读写同时进行。瓶颈是读卡器：单独读只有 235–255 MB/s（CFexpress A 正常 700–800 MB/s，读卡器可能接在 5 Gb/s 的口上）。拷到慢速机械移动硬盘时读写同时进行可能有用，遇到再测。
 - App 外壳 `src-tauri/`（包名 `kaola`，Tauri 2）：`main.rs` 提供界面调用的命令（`list_volumes` 只列 `/Volumes` 下带相机文件夹的盘；`scan_card`、`thumb`、`disk_info`、`pick_folder`、`duplicates`、`start_copy`、`start_reverify`、`cancel_task`、`reveal_path`、`open_license`），引擎事件走 `kaola` 频道。界面侧 `ui/tauri.js` 把按文件的事件换算成按片段的状态，接口和 `ui/demo.js` 一样。
-- 打包：`cd src-tauri && cargo tauri build --bundles app`，产物在 `target/release/bundle/macos/考拉考卡.app`。图标源图由 `tools/make_icon.py` 画出，再 `cargo tauri icon src-tauri/icon-source.png`（只保留 Mac 用的尺寸）。
+- 打包：`cd src-tauri && cargo tauri build --bundles app`，产物在 `target/release/bundle/macos/考拉考卡.app`。图标源图由 `tools/make_icon.py` 画出（和 `ui/img/logo.svg` 同一组数字，改 logo 要两边一起改），再 `cargo tauri icon src-tauri/icon-source.png`（只保留 Mac 用的尺寸）。
 - 回放页 `ui/dev/replay.html`：在浏览器里用引擎录下的真实消息驱动界面（替代 App 的 Rust 部分），检查 `tauri.js` 和 `app.js`。先用 `kaola-cli --scan / <卡> <目标> --events / --check-dups / --reverify … --events` 把数据录到 `ui/dev/recordings/`（不进 git，打包前删掉），再打开 `http://localhost:8732/dev/replay.html`。
 - 在 App 里测试：把样例卡做成 exFAT 磁盘映像挂载（`hdiutil create -fs ExFAT -volname A001TEST -srcfolder testdata/cards/A001TEST …`），App 会当成插入的卡。测完记得推出。
 - 样例卡：`python3 -I testdata/make_sample_cards.py`，生成到 `testdata/cards/`（不进 git）。`A001TEST` 仿 FX5 卡结构，`A7_MIXED` 仿索尼微单照片 + 视频卡。内容是随机数据，不含任何真实素材。
 - 界面：`ui/index.html` + `style.css` + `strings.js`（中文文字）+ `app.js`（界面逻辑）+ `demo.js`（演示后端）。在普通浏览器里打开时自动用演示后端，左下角有「演示控制」可切换场景；在 App 里时会用真后端（阶段三接入）。预览：`.claude/launch.json` 里的 `kaola-ui-demo`。
-- 设计数值来自 insblocks：`insblocks/Apps/InsBlocksMac/Design/DesignSystem.swift`、`insblocks/docs/UI-design.md`。数据之间用全角空白（U+2003）分隔，不用「·」。
+- 颜色、阴影都是 `ui/style.css` 开头的变量，浅色写在 `:root`，深色写在 `@media (prefers-color-scheme: dark)` 里，新加颜色两处都要写。字号、间距最初来自 insblocks（`insblocks/Apps/InsBlocksMac/Design/DesignSystem.swift`、`insblocks/docs/UI-design.md`）。数据之间用全角空白（U+2003）分隔，不用「·」。在浏览器里看深色：内置浏览器切到深色外观再刷新 `kaola-ui-demo`。
 
 ## 规则
 
