@@ -35,7 +35,11 @@
       "icons/icon.png"
     ],
     "resources": {
-      "../LICENSE": "LICENSE.txt"
+      "../LICENSE": "LICENSE.txt",
+      "../vendor/ffmpeg/ffmpeg": "ffmpeg/ffmpeg",
+      "../vendor/ffmpeg/ffprobe": "ffmpeg/ffprobe",
+      "../vendor/ffmpeg/LICENSE-ffmpeg.txt": "ffmpeg/LICENSE-ffmpeg.txt",
+      "../vendor/ffmpeg/README-ffmpeg.txt": "ffmpeg/README-ffmpeg.txt"
     },
     "publisher": "考拉考卡",
     "copyright": "© 2026 考拉考卡 contributors. Based on Bandua © 2026 Domingo Olmo Martin. MIT License.",

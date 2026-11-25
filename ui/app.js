@@ -62,9 +62,10 @@ const ICON = {
 // ------------------------------------------------------------------ state
 
 const NAME_TEMPLATE = "{日期}_{项目}_{卡名}";
-const DEFAULT_SETTINGS = { dup: "ask", verify: "fast", split: true, naming: NAME_TEMPLATE };
+const DEFAULT_SETTINGS = { dup: "ask", verify: "fast", split: true, naming: NAME_TEMPLATE, stillsDir: "copy", stillsFixed: null };
 
 const S = {
+  mode: store.get("mode", "copy"), // copy | stills (stills.js)
   cards: [],
   cardId: null,
   filter: "all",
@@ -210,7 +211,7 @@ function folderName(template = S.settings.naming) {
   return renderName(template, { project: S.project, card: c?.label || "A003C9X2", camera: c ? c.model : "FX5", at: new Date() });
 }
 
-const busy = () => S.phase === "running" || S.phase === "reverifying";
+const busy = () => S.phase === "running" || S.phase === "reverifying" || stillsBusy();
 
 // ------------------------------------------------------------------ source panel
 
@@ -495,7 +496,7 @@ async function loadThumb(img) {
     return url;
   });
   const url = await it.thumbLoading;
-  if (!img.isConnected) return;
+  if (!img.isConnected || img.dataset.preview) return;
   if (url) img.src = url;
   else img.outerHTML = `<span class="noimg">${esc(it.ext)}</span>`;
 }
@@ -726,6 +727,8 @@ function reverify() {
 }
 
 api.onEvent((e) => {
+  if (e.type.startsWith("still")) return onStillEvent(e);
+  if (e.type === "fatal" && stillsBusy()) return stillsFatal(e.message);
   switch (e.type) {
     case "started":
     case "reverify_started":
@@ -801,7 +804,7 @@ api.onCardsChanged(async (what) => {
     return;
   }
   // never pull the results away while they are on screen: refresh on "拷下一张"
-  if (busy() || S.phase === "done") {
+  if (busy() || S.phase === "done" || T.phase === "done") {
     S.cardsDirty = true;
     return;
   }
@@ -893,10 +896,12 @@ function openSettings() {
       <div class="row"><span class="k">${t("set_naming_preview")}</span><span class="v mono grow" id="tplPreview"></span>
         <button class="btn quiet small" data-a="tplReset">${t("set_naming_reset")}</button></div>
     </div>
+    ${stillsSettingsHTML()}
     <div class="section-label">${t("about")}</div>
     <div class="rows">
       <div class="row"><span class="k">${t("app")}</span><span class="v num">${t("version", { v: VERSION })}</span></div>
       <div class="row"><span class="k">Bandua</span><span class="v">Domingo Olmo Martin${EM}MIT</span></div>
+      <div class="row"><span class="k">FFmpeg</span><span class="v">7.1.2${EM}LGPL 2.1</span></div>
     </div>
     <div class="actions">
       <button class="btn quiet left" data-a="license">${t("license")}</button>
@@ -939,13 +944,37 @@ function openSettings() {
     saveTpl();
   };
   saveTpl();
+  bindStillsSettings(root, () => {
+    close();
+    openSettings();
+  });
   root.querySelector('[data-a="license"]').onclick = () => api.openLicense();
   root.querySelector('[data-a="close"]').onclick = () => close();
 }
 
 // ------------------------------------------------------------------ boot
 
+function renderMode() {
+  const el = $("modeSeg");
+  if (!el) return;
+  el.innerHTML = [["copy", t("mode_copy")], ["stills", t("mode_stills")]]
+    .map(([m, label]) => `<button data-m="${m}" class="${S.mode === m ? "on" : ""}"${busy() && S.mode !== m ? " disabled" : ""}>${label}</button>`)
+    .join("");
+  el.querySelectorAll("[data-m]").forEach((b) => (b.onclick = () => {
+    if (S.mode === b.dataset.m || busy()) return;
+    S.mode = b.dataset.m;
+    store.set("mode", S.mode);
+    if (S.mode === "stills") stillsRefreshOut();
+    renderAll();
+  }));
+}
+
 function renderAll() {
+  renderMode();
+  if (S.mode === "stills") {
+    renderStills();
+    return;
+  }
   renderSource();
   renderDest();
   renderClips();
@@ -955,9 +984,11 @@ function renderAll() {
 async function init() {
   if (!api.demo) document.body.classList.add("in-app");
   $("settingsBtn").onclick = openSettings;
+  stillsInit();
   S.cards = await api.listCards();
   S.cardId = S.cards[0]?.id ?? null;
   S.dest = await api.defaultDest();
+  if (S.mode === "stills") stillsRefreshOut();
   renderAll();
 }
 

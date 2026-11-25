@@ -1,6 +1,7 @@
 // 考拉考卡 desktop shell: exposes the copy engine (kaola-core) to the web interface in ../ui.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use kaola_core::still::{self, StillJob};
 use kaola_core::{check_duplicates, free_space, reverify_folder, run, scan, thumb, Event, Inventory, Job};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,12 +143,13 @@ async fn duplicates(job: Job) -> Result<Option<kaola_core::Duplicates>, String> 
     .map_err(|e| e.to_string())?
 }
 
-/// Runs a long task (copy or re-verification) on its own thread, one at a time, cancellable.
-/// Engine events go to the interface on the "kaola" channel; an error that stops the task
-/// before it starts goes as `{ type: "fatal", message }`.
-fn spawn_task<F>(app: AppHandle, state: State<AppState>, task: F) -> Result<(), String>
+/// Runs a long task (copy, re-verification, stills) on its own thread, one at a time,
+/// cancellable. Engine events go to the interface on the "kaola" channel; an error that stops
+/// the task before it starts goes as `{ type: "fatal", message }`.
+fn spawn_task<E, F>(app: AppHandle, state: State<AppState>, task: F) -> Result<(), String>
 where
-    F: FnOnce(&AtomicBool, &mut dyn FnMut(Event)) -> Result<(), String> + Send + 'static,
+    E: serde::Serialize,
+    F: FnOnce(&AtomicBool, &mut dyn FnMut(E)) -> Result<(), String> + Send + 'static,
 {
     let mut guard = state.cancel.lock().unwrap();
     if guard.is_some() {
@@ -158,7 +160,7 @@ where
     drop(guard);
     std::thread::spawn(move || {
         let app2 = app.clone();
-        let res = task(&flag, &mut |e: Event| {
+        let res = task(&flag, &mut |e: E| {
             let _ = app2.emit(EVENTS, &e);
         });
         if let Some(st) = app.try_state::<AppState>() {
@@ -171,14 +173,70 @@ where
     Ok(())
 }
 
+/// True when ffmpeg is available (bundled in the app, or installed) for stills.
+#[tauri::command]
+fn stills_ready() -> bool {
+    still::Tools::find().is_some()
+}
+
+/// Default folder for the stills of `source` (see `still::default_out_dir`).
+#[tauri::command]
+async fn stills_default_dir(source: String, dest: Option<String>) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let inv = scan(Path::new(&source)).ok()?;
+        still::default_out_dir(Path::new(&source), &inv, dest.as_deref().map(Path::new)).map(|p| p.display().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The frame a still would take at `at` seconds, small, as a data: URL. Only files inside
+/// `card` are read.
+#[tauri::command]
+async fn still_preview(card: String, rel: String, at: f64) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let rel_path = Path::new(&rel);
+        if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return None;
+        }
+        let card = Path::new(&card).canonicalize().ok()?;
+        let p = card.join(rel_path).canonicalize().ok()?;
+        if !p.starts_with(&card) {
+            return None;
+        }
+        let tools = still::Tools::find()?;
+        let data = still::preview(&tools, &p, at, 360).ok()?;
+        Some(format!("data:image/jpeg;base64,{}", thumb::base64(&data)))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// File picker for a 3D LUT (.cube).
+#[tauri::command]
+async fn pick_lut(app: AppHandle) -> Option<String> {
+    app.dialog().file().add_filter("LUT", &["cube", "CUBE"]).blocking_pick_file().map(|p| p.to_string())
+}
+
+#[tauri::command]
+fn start_stills(app: AppHandle, state: State<AppState>, job: StillJob) -> Result<(), String> {
+    let tools = still::Tools::find().ok_or("找不到 ffmpeg")?;
+    spawn_task(app, state, move |flag, emit| {
+        let inv = scan(&job.source)?;
+        still::export(&job, &inv, &tools, flag, emit).map(|_| ())
+    })
+}
+
 #[tauri::command]
 fn start_copy(app: AppHandle, state: State<AppState>, job: Job) -> Result<(), String> {
-    spawn_task(app, state, move |flag, emit| run(&job, flag, emit).map(|_| ()))
+    spawn_task(app, state, move |flag, emit: &mut dyn FnMut(Event)| run(&job, flag, emit).map(|_| ()))
 }
 
 #[tauri::command]
 fn start_reverify(app: AppHandle, state: State<AppState>, folder: String) -> Result<(), String> {
-    spawn_task(app, state, move |flag, emit| reverify_folder(Path::new(&folder), "zh", flag, emit).map(|_| ()))
+    spawn_task(app, state, move |flag, emit: &mut dyn FnMut(Event)| reverify_folder(Path::new(&folder), "zh", flag, emit).map(|_| ()))
 }
 
 #[tauri::command]
@@ -213,6 +271,11 @@ fn main() {
             duplicates,
             start_copy,
             start_reverify,
+            stills_ready,
+            stills_default_dir,
+            still_preview,
+            pick_lut,
+            start_stills,
             cancel_task,
             reveal_path,
             open_license

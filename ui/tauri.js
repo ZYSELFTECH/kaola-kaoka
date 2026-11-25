@@ -44,6 +44,7 @@ function tauriBackend() {
         bytes: it.bytes,
         files: it.files.length,
         time: it.time || 0,
+        stills: it.stills !== false,
         thumb: null,
         thumbRel: it.thumb,
       })),
@@ -168,6 +169,8 @@ function tauriBackend() {
   }
 
   listen("kaola", ({ payload: e }) => {
+    // still frames: the engine's events are already per clip
+    if (e.type.startsWith("still")) return emit(e);
     if (!run && e.type !== "fatal") return;
     switch (e.type) {
       case "started": {
@@ -322,6 +325,31 @@ function tauriBackend() {
     },
     async thumb(cardId, rel) {
       return invoke("thumb", { card: cardId, rel });
+    },
+    // ---- still frames
+    async stillsReady() {
+      return invoke("stills_ready");
+    },
+    async stillsDefaultDir(source, dest) {
+      return invoke("stills_default_dir", { source, dest });
+    },
+    async stillPreview(cardId, rel, at) {
+      return invoke("still_preview", { card: cardId, rel, at });
+    },
+    async pickLut() {
+      return invoke("pick_lut");
+    },
+    async pickStillsDir(start) {
+      const path = await invoke("pick_folder", { start: start || remember.get("stills") });
+      if (path) remember.set("stills", path);
+      return path;
+    },
+    async startStills(job) {
+      try {
+        await invoke("start_stills", { job });
+      } catch (err) {
+        emit({ type: "fatal", message: String(err) });
+      }
     },
     onEvent(cb) { listeners.push(cb); },
     onCardsChanged(cb) { cardListeners.push(cb); },

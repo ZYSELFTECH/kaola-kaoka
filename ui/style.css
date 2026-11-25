@@ -152,6 +152,9 @@ button:disabled { cursor: default; }
 }
 .brand-mark svg { width: 24px; height: 24px; display: block; }
 .titlebar .spacer { flex: 1; }
+/* 拷卡 | 静帧, next to the name */
+.mode-seg { margin-left: 14px; }
+.mode-seg button { height: 26px; padding: 0 14px; font-size: 13px; }
 
 main {
   min-height: 0;
@@ -482,6 +485,12 @@ main {
 .tile.off .thumb img, .tile.off .thumb .noimg, .tile.excluded .thumb img { opacity: 0.35; }
 .tile.off .tile-name, .tile.off .tile-meta, .tile.excluded .tile-name, .tile.excluded .tile-meta { color: var(--faint); }
 .tile.waiting .thumb img { opacity: 0.55; }
+/* clips a still cannot be taken from (X-OCN and other RAW): shown, not selectable */
+.tile.unsupported { cursor: default; }
+.grid.picking .tile.unsupported { cursor: default; }
+.tile.unsupported .thumb img, .tile.unsupported .thumb .noimg { opacity: 0.35; filter: grayscale(0.7); }
+.tile.unsupported .tile-name, .tile.unsupported .tile-meta { color: var(--faint); }
+.group-head.na { padding-left: 0; }
 .tile.skipped .thumb img { opacity: 0.35; filter: grayscale(0.6); }
 .tile.error .thumb { box-shadow: 0 0 0 2px var(--danger); }
 
@@ -527,6 +536,9 @@ main {
 .dock .details { display: flex; gap: 14px; color: var(--muted); white-space: nowrap; }
 .dock .details b { color: var(--ink); font-weight: 600; }
 .dock .warning { color: var(--danger); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.dock .at-field { width: 64px; text-align: center; padding: 0 6px; }
+.dock .at-field::-webkit-inner-spin-button { opacity: 0.6; }
+.dock .lut-btn { max-width: 220px; overflow: hidden; text-overflow: ellipsis; display: inline-block; line-height: 26px; }
 
 .progress {
   position: absolute; left: 0; right: 0; top: 0;
@@ -612,6 +624,14 @@ main {
 .sheet .section-label { font-size: 12px; color: var(--muted); font-weight: 600; margin: 4px 0 -6px; }
 .sheet .about { font-size: 12px; color: var(--muted); line-height: 1.6; }
 .sheet .about b { color: var(--ink); }
+/* choosable rows (LUT list) */
+.sheet .pickrow { cursor: pointer; gap: 10px; }
+.sheet .pickrow .k { flex: 1; min-width: 0; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sheet .pickrow .v { width: 16px; color: var(--accent-strong); display: grid; place-items: center; }
+.sheet .pickrow .v svg { width: 14px; height: 14px; }
+.sheet .pickrow.on .k { font-weight: 600; }
+.sheet .pickrow .btn { margin-right: -8px; }
+.sheet .row .v.grow { flex: 1; min-width: 0; text-align: left; font-weight: 500; }
 .sheet .naming { padding: 12px 14px 4px; gap: 10px; }
 .sheet .naming .field { width: 100%; background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); }
 .sheet .naming .field:focus { box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 5px rgba(255, 100, 24, 0.16); }

@@ -52,6 +52,7 @@ function makeFx5Card(label, reel, count, seed) {
       name,
       kind: "video",
       ext: "MXF",
+      stills: false,
       duration: seconds,
       res: "5K",
       fps: "29.97p",
@@ -83,6 +84,7 @@ function makeMixedCard() {
       name: `C000${i}`,
       kind: "video",
       ext: "MP4",
+      stills: true,
       duration: seconds,
       res: "4K",
       fps: "25p",
@@ -117,8 +119,34 @@ function makeMixedCard() {
   };
 }
 
+// FX5 card with X-OCN clips and XAVC clips side by side (as on a real FX5 card)
+function makeFx5MixCard() {
+  const c = makeFx5Card("A004CNH3", "004", 6, 31);
+  const rand = seeded(41);
+  for (let i = 1; i <= 10; i++) {
+    const seconds = 4 + rand() * 30;
+    c.items.push({
+      id: `A004CNH3/M4ROOT/CLIP/C00${String(i).padStart(2, "0")}.MP4`,
+      name: `C00${String(i).padStart(2, "0")}`,
+      kind: "video",
+      ext: "MP4",
+      stills: true,
+      duration: seconds,
+      res: "4K",
+      fps: "29.97p",
+      bytes: Math.round(seconds * 75 * MB),
+      files: 2,
+      time: DEMO_T0 + 2000 + i * 180,
+      thumb: fakeThumb(200 + i * 13, i + 20),
+    });
+  }
+  c.format = "X-OCN C2 5K 3:2 XAVC HS 4K";
+  return c;
+}
+
 const DEMO_CARDS = {
   fx5: () => [makeFx5Card("A001C7KQ", "001", 30, 11)],
+  fx5mix: () => [makeFx5MixCard()],
   mixed: () => [makeMixedCard()],
   two: () => [makeFx5Card("A001C7KQ", "001", 30, 11), makeFx5Card("B002C3MX", "002", 12, 23)],
   none: () => [],
@@ -135,6 +163,7 @@ function demoBackend() {
   const cardListeners = [];
   const history = new Map(); // `${dest}|${card}` -> { folder, date, ids:Set }
   let running = null;
+  let stillsCancel = false; // set by cancel() while stills are being exported
 
   const emit = (e) => listeners.forEach((cb) => cb(e));
   const cards = () => DEMO_CARDS[opts.cards]();
@@ -282,6 +311,7 @@ function demoBackend() {
       simulate({ card, items: job.items.map((id) => byId.get(id)), verify: "full", folder: job.folder, skip: new Set(), reverify: true });
     },
     async cancel() {
+      stillsCancel = true;
       if (!running) return;
       running.state.cancelled = true;
       clearInterval(running.timer);
@@ -290,6 +320,51 @@ function demoBackend() {
       emit({ type: "finished", status: "cancelled", copied: kept, skipped: 0, failed: 0, failed_ids: [], bytes: 0, seconds: 0 });
     },
     async reveal(path) { toast(`在访达中显示：${path}`); },
+    // ---- still frames (simulated: about 0.4 s per clip, the 3rd one fails when errors are on)
+    async stillsReady() { return true; },
+    async stillsDefaultDir(source, dest) {
+      const c = cards().find((x) => x.path === source);
+      return c && dest ? `${dest}/2026-11-23_${c.label}/静帧` : null;
+    },
+    async pickLut() { return "/Users/demo/LUT/SL3SG3CtoSignature_709.cube"; },
+    async pickStillsDir() { return "/Users/demo/静帧"; },
+    async startStills(job) {
+      const card = cards().find((c) => c.path === job.source);
+      const byId = new Map(card.items.map((it) => [it.id, it]));
+      const results = [];
+      const t0 = Date.now();
+      stillsCancel = false;
+      emit({ type: "stills_started", total: job.items.length, out_dir: job.out_dir });
+      let i = 0;
+      const step = () => {
+        if (stillsCancel) {
+          stillsCancel = false;
+          return finish(true);
+        }
+        if (i >= job.items.length) return finish(false);
+        const id = job.items[i];
+        const it = byId.get(id);
+        emit({ type: "still_item", index: i, id, name: it.name });
+        setTimeout(() => {
+          const ok = !(opts.errors === "two" && (i === 2 || i === 5));
+          const at = Math.min(job.at_s, Math.max(0, it.duration - 0.04));
+          const label = String(Math.round(at * 100) / 100);
+          const ext = job.format === "tiff" ? "tif" : "jpg";
+          const r = ok
+            ? { id, name: it.name, ok, path: `${job.out_dir}/${it.name}_${label}s.${ext}`, at_s: at, error: null }
+            : { id, name: it.name, ok, path: null, at_s: null, error: "Invalid data found when processing input" };
+          results.push(r);
+          emit({ type: "still_done", index: i, result: r });
+          i++;
+          step();
+        }, 400 / opts.speed);
+      };
+      const finish = (cancelled) => {
+        const done = results.filter((r) => r.ok).length;
+        emit({ type: "stills_finished", summary: { out_dir: job.out_dir, total: job.items.length, done, failed: results.length - done, cancelled, seconds: (Date.now() - t0) / 1000, results } });
+      };
+      step();
+    },
     async openLicense() { toast("打开 LICENSE"); },
     onEvent(cb) { listeners.push(cb); },
     onCardsChanged(cb) { cardListeners.push(cb); },
@@ -329,7 +404,7 @@ function demoBackend() {
     head.append(fold);
     box.append(
       head,
-      row("cards", "插入的卡", [["fx5", "FX5 卡"], ["mixed", "微单卡（照片 + 视频）"], ["two", "两张 FX5 卡"], ["none", "没有卡"]]),
+      row("cards", "插入的卡", [["fx5", "FX5 卡"], ["fx5mix", "FX5 卡（X-OCN + XAVC）"], ["mixed", "微单卡（照片 + 视频）"], ["two", "两张 FX5 卡"], ["none", "没有卡"]]),
       row("space", "目标硬盘", [["ok", "空间充足"], ["low", "空间不足"]]),
       row("dup", "重复素材", [["auto", "按实际（同卡拷第二次）"], ["none", "没有"], ["some", "部分重复"], ["all", "全部重复"]]),
       row("errors", "出错", [["none", "不出错"], ["two", "2 条出错"]]),

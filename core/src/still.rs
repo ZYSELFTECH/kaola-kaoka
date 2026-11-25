@@ -326,18 +326,74 @@ fn secs_label(s: f64) -> String {
     t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Exports one clip; returns the image path and the time of the frame taken.
-fn one(tools: &Tools, file: &Path, name: &str, job: &StillJob, lut: Option<&Path>) -> Result<(PathBuf, f64), String> {
-    let p = probe(tools, file)?;
-    let at = job.at_s.max(0.0);
-    // last frame when the clip is too short: frame k starts at k / fps
+/// Where to seek for the frame at `at_s`, and that frame's own time. The frame is the first one
+/// starting at or after `at_s`; the last frame when the clip is shorter.
+fn seek_for(p: &Probe, at_s: f64) -> (f64, f64) {
+    let at = at_s.max(0.0);
+    // frame k starts at k / fps
     let frames = if p.fps > 0.0 { (p.duration * p.fps).round() as i64 } else { 0 };
     let last_start = if frames > 0 { (frames - 1) as f64 / p.fps } else { 0.0 };
-    let (seek, taken) = if frames > 0 && at > last_start {
+    if frames > 0 && at > last_start {
         ((frames as f64 - 1.5) / p.fps, last_start) // half a frame before the last one: lands on it
     } else {
         (at, if p.fps > 0.0 { (at * p.fps - 1e-6).ceil().max(0.0) / p.fps } else { at })
-    };
+    }
+}
+
+/// A small JPEG of the frame at `at_s` (the frame a still would take), `width` pixels wide,
+/// for the interface. Colours as recorded (no LUT).
+pub fn preview(tools: &Tools, file: &Path, at_s: f64, width: u32) -> Result<Vec<u8>, String> {
+    let p = probe(tools, file)?;
+    let (seek, _) = seek_for(&p, at_s);
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("kaola-preview-{}-{nonce}.jpg", std::process::id()));
+    let range = if p.full_range { "full" } else { "limited" };
+    let vf = format!("scale={width}:-2:in_range={range}:in_color_matrix={}:out_range=full,format=yuvj420p", p.matrix);
+    let out = Command::new(&tools.ffmpeg)
+        .args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-ss", &format!("{:.6}", seek.max(0.0)), "-i"])
+        .arg(file)
+        .args(["-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn", "-vf", &vf, "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", "-update", "1"])
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("ffmpeg: {e}"))?;
+    let data = fs::read(&tmp).unwrap_or_default();
+    let _ = fs::remove_file(&tmp);
+    if !out.status.success() || data.is_empty() {
+        return Err(last_line(&out.stderr));
+    }
+    Ok(data)
+}
+
+/// Name of the folder stills go to inside a copy folder.
+pub const STILLS_DIR: &str = "静帧";
+
+/// Default folder for the stills of `source`: its own "静帧" folder when `source` is a copy
+/// made by 考拉考卡; otherwise the "静帧" folder of this card's latest copy in `dest_root`.
+pub fn default_out_dir(source: &Path, inv: &Inventory, dest_root: Option<&Path>) -> Option<PathBuf> {
+    if crate::history::load(source).is_some() {
+        return Some(source.join(STILLS_DIR));
+    }
+    let id = inv.card.identity();
+    let rd = fs::read_dir(dest_root?).ok()?;
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter_map(|p| {
+            let rec = crate::history::load(&p)?;
+            let last = rec.sessions.iter().map(|s| s.date).max()?;
+            (rec.card_id == id).then_some((last, p))
+        })
+        .max_by_key(|(d, _)| *d)
+        .map(|(_, p)| p.join(STILLS_DIR))
+}
+
+/// Exports one clip; returns the image path and the time of the frame taken.
+fn one(tools: &Tools, file: &Path, name: &str, job: &StillJob, lut: Option<&Path>) -> Result<(PathBuf, f64), String> {
+    let p = probe(tools, file)?;
+    let (seek, taken) = seek_for(&p, job.at_s);
 
     let final_name = format!("{name}_{}s.{}", secs_label(taken), job.format.ext());
     let part = job.out_dir.join(format!(".{final_name}.kaola-part"));
@@ -581,6 +637,36 @@ mod tests {
         fs::write(&one_d, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
         assert!(export(&job(&card, &out, vec![id.clone()], 0.0, StillFormat::Jpg, Some(one_d)), &inv, &t, &AtomicBool::new(false), &mut |_| {}).is_err());
         assert!(export(&job(&card, &out, vec![id], 0.0, StillFormat::Jpg, Some(lut_dir.join("none.cube"))), &inv, &t, &AtomicBool::new(false), &mut |_| {}).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn preview_and_default_folder() {
+        let Some(t) = tools() else { return };
+        let d = tmp("preview");
+        let card = d.join("A001TEST");
+        fs::create_dir_all(&card).unwrap();
+        let clip = make_clip(&t, &card, "C0001.MOV", "testsrc2=size=640x360:rate=25:duration=2");
+        let jpg = preview(&t, &clip, 1.0, 160).unwrap();
+        assert!(jpg.starts_with(&[0xff, 0xd8]));
+        let tmpf = d.join("p.jpg");
+        fs::write(&tmpf, &jpg).unwrap();
+        let o = Command::new(&t.ffprobe).args(["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0"]).arg(&tmpf).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "160,90");
+        assert!(preview(&t, &card.join("missing.mp4"), 0.0, 160).is_err());
+
+        // no copy yet: no default; after a copy: that copy's 静帧 folder; a copy folder: its own
+        let inv = inventory(&card).unwrap();
+        let dest = d.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        assert_eq!(default_out_dir(&card, &inv, Some(&dest)), None);
+        assert_eq!(default_out_dir(&card, &inv, None), None);
+        let job = crate::Job::new(&card, vec![dest.clone()]);
+        let summary = crate::run(&job, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let copy = dest.join(&summary.folder_name);
+        assert_eq!(default_out_dir(&card, &inv, Some(&dest)), Some(copy.join(STILLS_DIR)));
+        let copy_inv = inventory(&copy).unwrap();
+        assert_eq!(default_out_dir(&copy, &copy_inv, None), Some(copy.join(STILLS_DIR)));
         let _ = fs::remove_dir_all(&d);
     }
 
