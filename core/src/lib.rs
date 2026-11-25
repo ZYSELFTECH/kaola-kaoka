@@ -21,6 +21,7 @@ pub mod naming;
 pub mod plan;
 pub mod rawio;
 mod report;
+pub mod still;
 pub mod thumb;
 
 pub use hash::Algo;

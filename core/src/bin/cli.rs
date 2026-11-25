@@ -4,6 +4,14 @@
 //!   kaola-cli --scan <card>                        list what is on the card (JSON)
 //!   kaola-cli --check-dups <card> <dest>           earlier copies of this card in <dest> (JSON)
 //!   kaola-cli --reverify <copy folder>             read a copy back and compare checksums
+//!   kaola-cli --stills <card> <out folder>         one still per clip (XAVC S / HS…, not X-OCN)
+//!
+//! Still options:
+//!   --at SECONDS          time of the frame (default 0; the last frame when a clip is shorter)
+//!   --format jpg|tiff     8-bit JPEG (default) or 16-bit TIFF
+//!   --lut FILE.cube       3D LUT applied to the picture
+//!   --items ID,ID…        clip ids from --scan (default: every clip that supports stills)
+//!   --json / --events     summary as JSON / every event as one JSON line
 //!
 //! Copy options:
 //!   --project NAME        project name in the folder name
@@ -19,6 +27,7 @@
 //!   --json                print the summary as JSON on stdout (messages go to stderr)
 //!   --events              print every engine event as one JSON line on stdout (what the app receives)
 
+use kaola_core::still::{self, StillEvent, StillFormat, StillJob};
 use kaola_core::{check_duplicates, reverify_folder, run, scan, Algo, Event, Filter, Job, Layout, Verify};
 use std::path::PathBuf;
 use std::process::exit;
@@ -28,6 +37,7 @@ fn usage(msg: &str) -> ! {
     eprintln!("{msg}");
     eprintln!("usage: kaola-cli <card> <dest> [dest…] [--project X] [--name TEMPLATE] [--verify fast|full] [--reread] [--only video|photo] [--no-split] [--layout flat|mirror] [--skip-duplicates] [--algo xxh64|xxh3|md5|sha1] [--lang zh|en] [--json]");
     eprintln!("       kaola-cli --scan <card> | --check-dups <card> <dest> | --reverify <folder>");
+    eprintln!("       kaola-cli --stills <card> <out folder> [--at SECONDS] [--format jpg|tiff] [--lut FILE.cube] [--items ID,ID] [--json] [--events]");
     exit(2)
 }
 
@@ -76,6 +86,7 @@ fn main() {
                 }
             }
         }
+        Some("--stills") => stills(&args[1..], &cancel),
         _ => {}
     }
 
@@ -179,6 +190,61 @@ fn main() {
         Err(e) => {
             eprintln!("{e}");
             exit(2);
+        }
+    }
+}
+
+fn stills(args: &[String], cancel: &AtomicBool) -> ! {
+    let mut pos: Vec<PathBuf> = vec![];
+    let (mut at_s, mut format, mut lut, mut items) = (0.0, StillFormat::Jpg, None, None);
+    let (mut json, mut events) = (false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().cloned().unwrap_or_else(|| usage(&format!("{name} needs a value")));
+        match a.as_str() {
+            "--at" => at_s = value("--at").parse::<f64>().ok().filter(|s| *s >= 0.0).unwrap_or_else(|| usage("--at needs a number of seconds")),
+            "--format" => {
+                format = match value("--format").as_str() {
+                    "jpg" | "jpeg" => StillFormat::Jpg,
+                    "tif" | "tiff" => StillFormat::Tiff,
+                    other => usage(&format!("unknown still format: {other}")),
+                }
+            }
+            "--lut" => lut = Some(PathBuf::from(value("--lut"))),
+            "--items" => items = Some(value("--items").split(',').map(str::to_string).filter(|s| !s.is_empty()).collect::<Vec<_>>()),
+            "--json" => json = true,
+            "--events" => events = true,
+            s if s.starts_with("--") => usage(&format!("unknown option: {s}")),
+            _ => pos.push(PathBuf::from(a)),
+        }
+    }
+    let [source, out_dir] = <[PathBuf; 2]>::try_from(pos).unwrap_or_else(|_| usage("--stills needs a card and an output folder"));
+    let tools = still::Tools::find().unwrap_or_else(|| usage("ffmpeg and ffprobe not found"));
+    let inv = scan(&source).unwrap_or_else(|e| usage(&e));
+    let items = items.unwrap_or_else(|| inv.items.iter().filter(|i| i.stills).map(|i| i.id.clone()).collect());
+    let job = StillJob { source, items, at_s, format, lut, out_dir };
+    match still::export(&job, &inv, &tools, cancel, &mut |e| {
+        if events {
+            println!("{}", serde_json::to_string(&e).unwrap_or_default());
+        }
+        if let StillEvent::StillDone { result, .. } = &e {
+            match (&result.path, &result.error) {
+                (Some(p), _) => eprintln!("  {}  ->  {p}", result.name),
+                (_, Some(err)) => eprintln!("  {}  ERROR {err}", result.name),
+                _ => {}
+            }
+        }
+    }) {
+        Ok(s) => {
+            if json {
+                print_json(&s);
+            }
+            eprintln!("stills: {} done, {} failed, {:.1} s", s.done, s.failed, s.seconds);
+            exit(if s.failed == 0 && !s.cancelled { 0 } else { 1 })
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            exit(2)
         }
     }
 }

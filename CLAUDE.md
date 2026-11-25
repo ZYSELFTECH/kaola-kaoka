@@ -33,6 +33,11 @@
 - 重复素材：默认提醒，由用户选「跳过重复的」或「全部重新拷」；设置里可开「只拷新增」自动跳过重复。旧文件永不覆盖。
 - 界面（2026-11-23 重新设计，设计稿 `design/index.html`）：浅色是冷灰底白面板；深色跟随 Mac 系统外观，中性黑灰、白字。层级靠一层比一层亮加柔和阴影，不靠边框。橙色 #FF6418 只用于主按钮、选中和进度，主按钮是亮橙＋细颗粒＋浅色描边＋外圈光晕；完成和校验用翠绿。Logo 是深色底上三张扇形叠放的存储卡（「白卡」配色，纯色无渐变），文件 `ui/img/logo.svg`。中文。
 
+- 静帧（2026-11-25 定，分两部分）：
+  1. 考拉考卡里单独一个「静帧」页面，只给 XAVC S / HS 这类 MP4 素材导出静帧；X-OCN 不支持（不能选）。按设置的秒数取帧（超出片长取最后一帧），导出 JPG 或 16 位 TIFF 二选一，颜色可选 Log 原样或套自己添加的 LUT（.cube）。默认存进这张卡的拷贝文件夹（`静帧/`），设置里可改成固定位置。解码用 ffmpeg，打包进 App。
+  2. 以后做达芬奇插件：在时间线上打标记点，插件导出这些标记点的静帧（X-OCN 也靠它）。
+  - 调研结果：ffmpeg 解不了 X-OCN；达芬奇里的索尼解码库 `libSonyRawDev.dylib` 无公开接口、许可不允许，不用。XAVC S（A7S III 样片，H.264 10 位 4:2:2，S-Log3）文件标记为全范围亮度，实测相符，照标记解码；索尼官方 LUT 和用户的 Signature LUT 都能正确套用；`-ss` 取帧精确到帧，4K 单张约 1 秒。
+
 ## Bandua 代码审查（2026-11-22，v0.2.0，提交 79e7537）
 
 - 技术栈：Rust 核心（core/，约 2800 行）+ Tauri 2 桌面壳 + 纯 HTML/JS 界面（ui/，无 npm）。MIT。
@@ -42,19 +47,18 @@
 
 ## 待定
 
-- 静帧默认取哪一帧（中间帧 / 第一帧 / 指定秒数）；是否同时出 DNG 和 JPG。
 - 需要真实 FX5 样片验证解码和元数据读取。
 
 ## 开发
 
 - 代码基于 Bandua v0.2.0（提交 79e7537，保留了原作者的 git 历史）。远程仓库叫 `upstream`，推送已禁用。我们的改动在 `kaola-v1` 分支；`main` 保持 Bandua 原样。Bandua 原作者的工作说明存档在 `docs/upstream-bandua-CLAUDE.md`，那是写给原作者的，不适用于本项目。
 - Rust 装在 `~/.cargo`（用前 `export PATH="$HOME/.cargo/bin:$PATH"`）。引擎包名 `kaola-core`，测试：`cargo test -p kaola-core`。
-- 引擎结构（`core/src/`）：`card.rs` 读索尼 MEDIAPRO 认卡（`*_CINE/`、`XDROOT/`、`PRIVATE/M4ROOT/`，以及 FX5 录 XAVC 时放在卡根目录的 `M4ROOT/`，2026-11-23 真卡发现）；`plan.rs` 盘点文件（视频/照片/附属/缩略图/系统/其他）并决定拷贝路径（摊平、分流、重名加 `_2`）；`history.rs` 拷卡记录 `.kaola.json` 与查重；`naming.rs` 文件夹命名规则（界面预览在 `ui/app.js` 的 `renderName`，两边要一起改）；`lib.rs` 拷贝流程（快速/严谨两档、对账、补校验 `reverify_folder`）；`report.rs` MHL 1.1 + 网页报告；`tests.rs` 端到端测试。`hash.rs`、`rawio.rs` 来自 Bandua，未改。
+- 引擎结构（`core/src/`）：`card.rs` 读索尼 MEDIAPRO 认卡（`*_CINE/`、`XDROOT/`、`PRIVATE/M4ROOT/`，以及 FX5 录 XAVC 时放在卡根目录的 `M4ROOT/`，2026-11-23 真卡发现）；`plan.rs` 盘点文件（视频/照片/附属/缩略图/系统/其他）并决定拷贝路径（摊平、分流、重名加 `_2`）；`history.rs` 拷卡记录 `.kaola.json` 与查重；`naming.rs` 文件夹命名规则（界面预览在 `ui/app.js` 的 `renderName`，两边要一起改）；`lib.rs` 拷贝流程（快速/严谨两档、对账、补校验 `reverify_folder`）；`report.rs` MHL 1.1 + 网页报告；`still.rs` 导出静帧（调用 ffmpeg/ffprobe，`Tools::find` 依次找 `KAOLA_FFMPEG_DIR`、App 内、Homebrew、PATH；先写 `.名字.kaola-part` 再用硬链接改正式名，绝不覆盖，重名加 `_2`；片段的 `Item.stills` 标记能否导出，X-OCN 靠卡索引或 MXF 开头的 `videoCodec="X-OCN…"` 认出）；`tests.rs` 端到端测试。`hash.rs`、`rawio.rs` 来自 Bandua，未改。
 - 拷贝安全规则（来自 Bandua，必须保持）：先写 `.kaola-part`，核对通过才改正式名，否则改成 `.校验失败`；严谨模式绕过系统缓存回读；拷贝前后检查卡上文件是否变化；旧文件永不覆盖。新增情况都要配故障模拟测试。落盘用 `rawio::flush_to_disk`：网络共享盘（SMB/NAS）不支持 Mac 的强制落盘（F_FULLFSYNC，报 os error 45），自动退回普通 fsync（2026-11-23 拷到 NAS时发现）。
 - 拷贝文件夹最外层只放素材（2026-11-23 定）：视频片段的附属文件（如索尼 M01.XML）、MHL、报告、补校验报告、`.kaola.json` 都放 `_附属文件/`（英文界面 `_Extras/`）。MHL 里的路径相对 MHL 自己（`../xxx.mxf`）。旧版拷贝（这些文件在最外层）仍能查重、补校验、追加；追加时记录留在原处，新清单进 `_附属文件/`。
 - 文件夹命名：设置里的模板，字段 `{日期}{短日期}{时间}{项目}{卡名}{卷号}{机型}`（也认英文名），空字段连同旁边的分隔符一起省掉，默认 `{日期}_{项目}_{卡名}`。命令行 `--name`。重名加 `_2`，引擎回报的 `folder_name` 是实际用的名字。
 - 摊平只用于结构确定的素材：索尼目录里的片段、照片、单文件视频。RED .RDC、图像序列这类「一条片段是一个文件夹」的保留片段文件夹。不认识的文件一律拷到「其他/」，保留卡上路径。
-- 命令行：`target/debug/kaola-cli <卡> <目标> [--verify fast|full] [--only video|photo] [--skip-duplicates] [--json]`，以及 `--scan <卡>`、`--check-dups <卡> <目标>`、`--reverify <拷贝文件夹>`。样例输出放 `testdata/out/`（不进 git），预览用 `.claude/launch.json` 里的 `kaola-report-preview`。
+- 命令行：`target/debug/kaola-cli <卡> <目标> [--verify fast|full] [--only video|photo] [--skip-duplicates] [--json]`，以及 `--scan <卡>`、`--check-dups <卡> <目标>`、`--reverify <拷贝文件夹>`、`--stills <卡或文件夹> <输出文件夹> [--at 秒] [--format jpg|tiff] [--lut x.cube] [--items id,id] [--json] [--events]`。静帧文件名 `片段名_秒数s.jpg`，超出片长时取最后一帧、秒数写实际时间。静帧测试用 ffmpeg 当场生成 ProRes 样片，找不到 ffmpeg 会跳过（输出里有提示）。样例输出放 `testdata/out/`（不进 git），预览用 `.claude/launch.json` 里的 `kaola-report-preview`。
 - 速度实测（2026-11-22，真卡 A001C2UL 13.85 GB → 内置硬盘，快速模式，各 4 次）：轮流读写平均约 268 MB/s，读写同时进行约 277 MB/s，差别在波动范围内，所以没采用读写同时进行。瓶颈是读卡器：单独读只有 235–255 MB/s（CFexpress A 正常 700–800 MB/s，读卡器可能接在 5 Gb/s 的口上）。拷到慢速机械移动硬盘时读写同时进行可能有用，遇到再测。
 - App 外壳 `src-tauri/`（包名 `kaola`，Tauri 2）：`main.rs` 提供界面调用的命令（`list_volumes` 只列 `/Volumes` 下带相机文件夹的盘；`scan_card`、`thumb`、`disk_info`、`pick_folder`、`duplicates`、`start_copy`、`start_reverify`、`cancel_task`、`reveal_path`、`open_license`），引擎事件走 `kaola` 频道。界面侧 `ui/tauri.js` 把按文件的事件换算成按片段的状态，接口和 `ui/demo.js` 一样。
 - 打包：`cd src-tauri && cargo tauri build --bundles app`，产物在 `target/release/bundle/macos/考拉考卡.app`。图标源图由 `tools/make_icon.py` 画出（和 `ui/img/logo.svg` 同一组数字，改 logo 要两边一起改），再 `cargo tauri icon src-tauri/icon-source.png`（只保留 Mac 用的尺寸）。

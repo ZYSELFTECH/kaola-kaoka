@@ -82,6 +82,8 @@ pub struct Item {
     pub indexed: bool,
     /// When it was shot: modification time of the main file, Unix seconds (0 if unknown)
     pub time: i64,
+    /// A still frame can be exported (ordinary video such as XAVC S / HS; not X-OCN or other RAW)
+    pub stills: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -187,6 +189,7 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
             folder: None,
             indexed: true,
             time: 0,
+            stills: crate::still::supported(&ext_of(&c.media), false, Some(&c.codec)),
         });
     }
     for s in &card.system_files {
@@ -254,6 +257,10 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
             }
         }
         *brand_bytes.entry(g.brand.label().to_string()).or_default() += g.bytes;
+        // a copied X-OCN clip has no card index any more: its MXF names its own codec
+        let main_ext = ext_of(&files[ordered[0]].rel);
+        let codec = if main_ext == "mxf" { crate::still::codec_hint(&files[ordered[0]].abs) } else { None };
+        let stills = crate::still::supported(&main_ext, g.is_folder, codec.as_deref());
         items.push(Item {
             id: g.rel_path.clone(),
             name: g.name.clone(),
@@ -268,6 +275,7 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
             folder: g.is_folder.then(|| g.rel_path.clone()),
             indexed: false,
             time: 0,
+            stills,
         });
     }
 
@@ -334,6 +342,7 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
             folder: None,
             indexed: false,
             time: 0,
+            stills: false,
         });
     }
 
