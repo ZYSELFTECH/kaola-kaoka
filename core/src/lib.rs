@@ -37,11 +37,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const APP_NAME: &str = "考拉考卡";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUF: usize = 8 * 1024 * 1024;
+/// Blocks read ahead of the writer (each BUF bytes)
+const PIPE_BLOCKS: usize = 2;
 const PART_SUFFIX: &str = ".kaola-part";
 const BAD_SUFFIX: &str = ".校验失败";
 
@@ -627,6 +630,10 @@ thread_local! {
     static BEFORE_REREAD: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     /// Test hook: called on each temporary copy right after it was flushed to disk.
     static AFTER_WRITE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    /// Test hook: writing fails once this many bytes of a file were written.
+    static FAIL_WRITE_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Test hook: the user cancels once this many bytes of a file were written.
+    static CANCEL_WRITE_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 struct CopyOpts<'a> {
@@ -688,18 +695,62 @@ fn copy_and_verify_inner(
         rawio::prepare_write(&out);
         outs.push(out);
     }
+    // Reading the next block and writing this one happen at the same time: a reader thread hands
+    // full blocks over, this thread hashes and writes them. A copy then runs at the speed of the
+    // slower side instead of the two added up (card reader 250 MB/s, NAS 100 MB/s: 72 -> ~100).
     let mut h = hash::Hasher::new(o.algo);
-    rawio::read_sized(&mut src, f.size, buf, |data| {
-        cancelled()?;
-        h.update(data);
-        for (out, p) in outs.iter_mut().zip(parts) {
-            out.write_all(data).map_err(|e| format!("{} {}：{e}", tr(lg, "write"), p.display()))?;
-        }
-        progress(Phase::Copy, data.len() as u64);
-        Ok(())
-    })
-    .map_err(|e| read_err(lg, tr(lg, "src_read"), e, f.size))?;
-    drop(src);
+    let (full_tx, full_rx) = mpsc::sync_channel::<Vec<u8>>(PIPE_BLOCKS);
+    let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
+    for _ in 0..=PIPE_BLOCKS {
+        let _ = free_tx.send(Vec::with_capacity(buf.len()));
+    }
+    let read_buf: &mut [u8] = &mut *buf; // lent to the reader thread until the scope ends
+    let (read_result, write_result) = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            rawio::read_sized(&mut src, f.size, read_buf, |data| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(tr(lg, "cancelled_word").into());
+                }
+                // the writer stopped (write error, cancel): its side of the pipe is gone
+                let mut block = free_rx.recv().map_err(|_| String::new())?;
+                block.clear();
+                block.extend_from_slice(data);
+                full_tx.send(block).map_err(|_| String::new())
+            })
+        });
+        let written = (|| -> Result<(), String> {
+            let (full_rx, free_tx) = (full_rx, free_tx); // dropped on return: stops the reader
+            #[cfg(test)]
+            let mut written = 0u64;
+            for block in full_rx.iter() {
+                cancelled()?;
+                #[cfg(test)]
+                {
+                    if FAIL_WRITE_AT.with(|c| c.get()).is_some_and(|at| written >= at) {
+                        return Err("simulated write failure".into());
+                    }
+                    if CANCEL_WRITE_AT.with(|c| c.get()).is_some_and(|at| written >= at) {
+                        cancel.store(true, Ordering::Relaxed);
+                        cancelled()?;
+                    }
+                    written += block.len() as u64;
+                }
+                h.update(&block);
+                for (out, p) in outs.iter_mut().zip(parts) {
+                    out.write_all(&block).map_err(|e| format!("{} {}：{e}", tr(lg, "write"), p.display()))?;
+                }
+                progress(Phase::Copy, block.len() as u64);
+                let _ = free_tx.send(block);
+            }
+            Ok(())
+        })();
+        (reader.join(), written)
+    });
+    write_result?;
+    match read_result {
+        Ok(r) => r.map_err(|e| read_err(lg, tr(lg, "src_read"), e, f.size))?,
+        Err(_) => return Err(tr(lg, "src_read").into()),
+    }
     // physically on disk (F_FULLFSYNC on macOS, plain fsync on network shares), then out of the cache
     for out in &outs {
         rawio::flush_to_disk(out).map_err(|e| format!("{}：{e}", tr(lg, "sync")))?;

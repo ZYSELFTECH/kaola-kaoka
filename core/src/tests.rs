@@ -522,3 +522,51 @@ fn cancelling_leaves_no_partial_file() {
     assert!(leftovers(&s.dest_dirs[0]).is_empty());
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A card with one clip of several read blocks (40 MB) and a small one.
+fn big_clip_card(root: &Path) -> PathBuf {
+    let card = root.join("BIGCARD");
+    let dir = card.join("DCIM/100MSDCF");
+    fs::create_dir_all(&dir).unwrap();
+    let big: Vec<u8> = (0..40u32 * 1024 * 1024).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    fs::write(dir.join("C0001.MP4"), &big).unwrap();
+    fs::write(dir.join("C0002.MP4"), vec![7u8; 1024 * 1024]).unwrap();
+    card
+}
+
+#[test]
+fn write_failure_mid_file_stops_the_reader() {
+    // reading and writing run side by side: a write error part-way must stop the reader thread
+    // (no hang), fail only that clip and leave no half-written file
+    let root = tmp("writefail");
+    let src = big_clip_card(&root);
+    FAIL_WRITE_AT.with(|c| c.set(Some(16 * 1024 * 1024)));
+    let s = run(&Job::new(&src, dests(&root, 1)), &AtomicBool::new(false), &mut quiet()).unwrap();
+    FAIL_WRITE_AT.with(|c| c.set(None));
+    let ok = |name: &str| s.files.iter().find(|f| f.rel.ends_with(name)).map(|f| f.ok);
+    assert_eq!(ok("C0001.MP4"), Some(false));
+    assert_eq!(ok("C0002.MP4"), Some(true));
+    assert!(!s.success());
+    assert!(leftovers(&s.dest_dirs[0]).is_empty(), "{:?}", leftovers(&s.dest_dirs[0]));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancel_mid_file_and_big_files_copy_exactly() {
+    let root = tmp("midcancel");
+    let src = big_clip_card(&root);
+    // a whole copy first: several blocks in flight, the copy is byte for byte the card file
+    let s = run(&Job::new(&src, dests(&root, 2)), &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success());
+    assert_copies_match(&s);
+    // then a copy cancelled half-way through the 40 MB clip
+    let dest = vec![root.join("cancelled")];
+    fs::create_dir_all(&dest[0]).unwrap();
+    CANCEL_WRITE_AT.with(|c| c.set(Some(16 * 1024 * 1024)));
+    let s = run(&Job::new(&src, dest), &AtomicBool::new(false), &mut quiet()).unwrap();
+    CANCEL_WRITE_AT.with(|c| c.set(None));
+    assert!(s.cancelled && !s.success());
+    assert!(leftovers(&s.dest_dirs[0]).is_empty());
+    assert!(WalkDir::new(&s.dest_dirs[0]).into_iter().flatten().all(|e| !e.file_name().to_string_lossy().ends_with("C0001.MP4")));
+    let _ = fs::remove_dir_all(&root);
+}
