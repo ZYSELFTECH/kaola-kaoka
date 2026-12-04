@@ -570,3 +570,207 @@ fn cancel_mid_file_and_big_files_copy_exactly() {
     assert!(WalkDir::new(&s.dest_dirs[0]).into_iter().flatten().all(|e| !e.file_name().to_string_lossy().ends_with("C0001.MP4")));
     let _ = fs::remove_dir_all(&root);
 }
+
+// ------------------------------------------------------------------ what to copy: footage only / extras / whole card
+
+/// A WAV file of `secs` seconds (48 kHz, 16-bit stereo) with a Broadcast Wave "bext" chunk of odd
+/// length before "fmt ", as recorders write them.
+fn wav(secs: u32) -> Vec<u8> {
+    let byte_rate = 48_000u32 * 4;
+    let data_len = byte_rate * secs;
+    let bext = vec![b'b'; 603];
+    let mut v = vec![];
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(4 + 8 + 604 + 8 + 16 + 8 + data_len).to_le_bytes());
+    v.extend_from_slice(b"WAVE");
+    v.extend_from_slice(b"bext");
+    v.extend_from_slice(&(bext.len() as u32).to_le_bytes());
+    v.extend_from_slice(&bext);
+    v.push(0); // pad byte of the odd-length chunk
+    v.extend_from_slice(b"fmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    v.extend_from_slice(&2u16.to_le_bytes()); // channels
+    v.extend_from_slice(&48_000u32.to_le_bytes());
+    v.extend_from_slice(&byte_rate.to_le_bytes());
+    v.extend_from_slice(&4u16.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&data_len.to_le_bytes());
+    v.extend((0..data_len).map(|i| (i % 253) as u8));
+    v
+}
+
+/// FX5 card with what cameras and users leave next to the footage: LUTs loaded into the camera,
+/// an empty X-OCN index, and a sound recording.
+fn fx5_card_with_extras(root: &Path, label: &str) -> PathBuf {
+    let src = fx5_card(root, label, 3);
+    let put = |rel: &str, data: &[u8]| {
+        let p = src.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    };
+    put("SONY/PRO/LUT/Look.cube", b"LUT_3D_SIZE 2\n");
+    put("M4ROOT/GENERAL/LUT/SL3SG3Ctos709.cube", b"LUT_3D_SIZE 2\n");
+    put("CINEROOT/MEDIAPRO.xml", b"<MediaProfile><Properties/></MediaProfile>");
+    put("REC/ZOOM0001.WAV", &wav(1));
+    src
+}
+
+#[test]
+fn footage_only_leaves_sidecars_and_other_files() {
+    let root = tmp("footageonly");
+    let src = fx5_card_with_extras(&root, "A001FOOT");
+    let inv = scan(&src).unwrap();
+    let rec = inv.items.iter().find(|i| i.kind == ItemKind::Audio).expect("the WAV is a sound recording");
+    assert_eq!((rec.name.as_str(), rec.ext.as_str()), ("ZOOM0001", "WAV"));
+    assert!((rec.duration_s.unwrap() - 1.0).abs() < 1e-6, "{:?}", rec.duration_s);
+
+    let mut job = Job::new(&src, dests(&root, 1));
+    job.extras = false;
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success(), "{:?} {:?}", s.files.iter().filter(|f| !f.ok).collect::<Vec<_>>(), s.missing);
+    assert_copies_match(&s);
+    let dir = &s.dest_dirs[0];
+    let mut copied: Vec<String> = WalkDir::new(dir)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned())
+        .collect();
+    copied.sort();
+    // footage by kind, the copy's own lists and record; no sidecar, no "other"
+    let rec_file = format!("_附属文件/{}", history::RECORD_FILE);
+    let mhl = format!("_附属文件/{}.mhl", s.folder_name);
+    let report = format!("_附属文件/{}_报告.html", s.folder_name);
+    let mut expected = vec![
+        "视频/A001C001_261122AB.mxf".to_string(),
+        "视频/A001C002_261122AB.mxf".into(),
+        "视频/A001C003_261122AB.mxf".into(),
+        "音频/ZOOM0001.WAV".into(),
+        rec_file,
+        mhl,
+        report.clone(),
+    ];
+    expected.sort();
+    assert_eq!(copied, expected);
+    // what stayed on the card is listed in the summary and the report
+    let mut left = s.left_out.clone();
+    left.sort();
+    assert_eq!(
+        left,
+        vec![
+            "A001FOOT_CINE/Clip/A001C001_261122AB/A001C001_261122ABM01.xml",
+            "A001FOOT_CINE/Clip/A001C002_261122AB/A001C002_261122ABM01.xml",
+            "A001FOOT_CINE/Clip/A001C003_261122AB/A001C003_261122ABM01.xml",
+            "CINEROOT/MEDIAPRO.xml",
+            "M4ROOT/GENERAL/LUT/SL3SG3Ctos709.cube",
+            "SONY/PRO/LUT/Look.cube",
+        ]
+    );
+    let html = fs::read_to_string(dir.join(&report)).unwrap();
+    assert!(html.contains("没有拷贝的附属和其他文件") && html.contains("SONY/PRO/LUT/Look.cube") && html.contains("音频 1 条"));
+    // re-verification sees exactly the footage
+    let r = reverify_folder(dir, "zh", &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(r.ok && r.files_ok == 4 && r.extra.is_empty(), "{:?} {:?}", r.errors, r.extra);
+
+    // the same card again: every clip and the recording are already there, sidecars or not
+    let dup = check_duplicates(&job, &inv, &job.destinations[0]).unwrap();
+    assert_eq!((dup.items.len(), dup.fresh_items.len(), dup.other_files.len()), (4, 0, 0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn extras_keep_sidecars_and_other_files() {
+    let root = tmp("extras");
+    let src = fx5_card_with_extras(&root, "A001EXT");
+    let job = Job::new(&src, dests(&root, 1)); // extras on by default in the engine
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success());
+    assert!(s.left_out.is_empty(), "{:?}", s.left_out);
+    assert_copies_match(&s);
+    let dir = &s.dest_dirs[0];
+    for p in [
+        "视频/A001C001_261122AB.mxf",
+        "音频/ZOOM0001.WAV",
+        "_附属文件/A001C001_261122ABM01.xml",
+        "其他/SONY/PRO/LUT/Look.cube",
+        "其他/M4ROOT/GENERAL/LUT/SL3SG3Ctos709.cube",
+        "其他/CINEROOT/MEDIAPRO.xml",
+    ] {
+        assert!(dir.join(p).is_file(), "{p}");
+    }
+    // camera bookkeeping is still left on the card
+    assert!(!dir.join("其他/PRIVATE").exists() && !dir.join("其他/AVF_INFO").exists());
+    // a later footage-only copy of the same card finds everything already there
+    let mut only = job.clone();
+    only.extras = false;
+    let dup = check_duplicates(&only, &scan(&src).unwrap(), &job.destinations[0]).unwrap();
+    assert_eq!((dup.items.len(), dup.fresh_items.len()), (4, 0));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn whole_card_backup_is_an_exact_copy() {
+    let root = tmp("wholecard");
+    let src = fx5_card_with_extras(&root, "A001WHOLE");
+    fs::create_dir_all(src.join("A001WHOLE_CINE/General")).unwrap(); // empty folder written by the camera
+    let mut job = Job::new(&src, dests(&root, 2));
+    job.layout = Layout::Mirror;
+    job.extras = false; // no effect on a whole-card backup
+    job.verify = Verify::Full;
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    assert!(s.success(), "{:?}", s.files.iter().filter(|f| !f.ok).collect::<Vec<_>>());
+    assert!(s.left_out.is_empty());
+    assert_copies_match(&s);
+    for dir in &s.dest_dirs {
+        // every file and every folder of the card, at the same place
+        for e in WalkDir::new(&src).min_depth(1).into_iter().flatten() {
+            let rel = e.path().strip_prefix(&src).unwrap();
+            let there = dir.join(rel);
+            if e.file_type().is_dir() {
+                assert!(there.is_dir(), "{}", rel.display());
+            } else {
+                assert_eq!(fs::read(&there).unwrap(), fs::read(e.path()).unwrap(), "{}", rel.display());
+            }
+        }
+        assert!(dir.join("A001WHOLE_CINE/General").is_dir() && dir.join("A001WHOLE_CINE/Sub").is_dir());
+        // nothing else at the top but the card's own folders and _附属文件
+        let mut top: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        top.sort();
+        assert_eq!(top, ["A001WHOLE_CINE", "AVF_INFO", "CINEROOT", "M4ROOT", "PRIVATE", "REC", "SONY", "_附属文件"]);
+        let r = reverify_folder(dir, "zh", &AtomicBool::new(false), &mut quiet()).unwrap();
+        assert!(r.ok && r.extra.is_empty(), "{:?} {:?}", r.errors, r.extra);
+    }
+    // a whole-card backup never adds to an earlier copy
+    assert!(check_duplicates(&job, &scan(&src).unwrap(), &job.destinations[0]).is_none());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn whole_card_backup_failures_leave_no_partial_file() {
+    let root = tmp("wholefail");
+    let src = big_clip_card(&root);
+    let mut job = Job::new(&src, dests(&root, 1));
+    job.layout = Layout::Mirror;
+    // a write error part-way through the big clip: that file fails, the rest is copied
+    FAIL_WRITE_AT.with(|c| c.set(Some(16 * 1024 * 1024)));
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    FAIL_WRITE_AT.with(|c| c.set(None));
+    assert!(!s.success());
+    assert!(leftovers(&s.dest_dirs[0]).is_empty(), "{:?}", leftovers(&s.dest_dirs[0]));
+    assert!(!s.dest_dirs[0].join("DCIM/100MSDCF/C0001.MP4").exists());
+    assert!(s.dest_dirs[0].join("DCIM/100MSDCF/C0002.MP4").is_file());
+    // cancelled half-way: no partial file either
+    let dest = vec![root.join("cancelled")];
+    fs::create_dir_all(&dest[0]).unwrap();
+    let mut job = Job::new(&src, dest);
+    job.layout = Layout::Mirror;
+    CANCEL_WRITE_AT.with(|c| c.set(Some(16 * 1024 * 1024)));
+    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    CANCEL_WRITE_AT.with(|c| c.set(None));
+    assert!(s.cancelled && !s.success());
+    assert!(leftovers(&s.dest_dirs[0]).is_empty());
+    assert!(!s.dest_dirs[0].join("DCIM/100MSDCF/C0001.MP4").exists());
+    let _ = fs::remove_dir_all(&root);
+}

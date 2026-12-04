@@ -23,13 +23,15 @@ pub enum FileKind {
     Video,
     /// Still image (JPEG, HEIF, RAW…)
     Photo,
+    /// Sound recording (WAV, MP3…)
+    Audio,
     /// File that belongs to a clip or photo (Sony M01.XML, same-name .srt…)
     Sidecar,
     /// Thumbnail written by the camera for its own index
     Thumb,
     /// Camera bookkeeping (MEDIAPRO, database…)
     System,
-    /// Anything else (proxies, audio, documents): copied to "other"
+    /// Anything else (proxies, LUTs, documents): copied to "other" when asked
     Other,
 }
 
@@ -38,6 +40,7 @@ pub enum FileKind {
 pub enum ItemKind {
     Video,
     Photo,
+    Audio,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +116,7 @@ pub const PHOTO_EXT: &[&str] = &[
     "jpg", "jpeg", "heif", "heic", "hif", "arw", "cr2", "cr3", "nef", "nrw", "raf", "rw2", "orf", "dng", "pef",
     "srw", "x3f", "3fr", "iiq", "png", "tif", "tiff",
 ];
+pub const AUDIO_EXT: &[&str] = &["wav", "bwf", "mp3", "m4a", "aac", "flac", "aif", "aiff", "ogg", "opus"];
 const JPEG_LIKE: &[&str] = &["jpg", "jpeg"];
 const SIDECAR_EXT: &[&str] = &["xml", "srt", "lrf", "thm", "xmp", "sidecar", "rmd"];
 
@@ -346,6 +350,37 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
         });
     }
 
+    // 2d. Sound recordings: one item per file (recorders, separate camera audio)
+    for i in 0..files.len() {
+        if files[i].kind != FileKind::Other || files[i].item.is_some() {
+            continue;
+        }
+        let rel = files[i].rel.clone();
+        let e = ext_of(&rel);
+        if !AUDIO_EXT.contains(&e.as_str()) {
+            continue;
+        }
+        let id = items.len();
+        files[i].kind = FileKind::Audio;
+        files[i].item = Some(id);
+        items.push(Item {
+            id: rel.clone(),
+            name: stem_of(&rel).to_string(),
+            kind: ItemKind::Audio,
+            bytes: files[i].size,
+            files: vec![i],
+            ext: e.to_ascii_uppercase(),
+            thumb: None,
+            duration_s: if matches!(e.as_str(), "wav" | "bwf") { wav_duration(&files[i].abs) } else { None },
+            res: String::new(),
+            fps: String::new(),
+            folder: None,
+            indexed: false,
+            time: 0,
+            stills: false,
+        });
+    }
+
     // Items in card order (by the main file's path), so the interface lists them as the camera does
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| files[items[a].files[0]].rel.cmp(&files[items[b].files[0]].rel));
@@ -366,6 +401,41 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
         brand_bytes.into_iter().max_by_key(|(_, b)| *b).map(|(n, _)| n).unwrap_or_default()
     };
     Ok(Inventory { card, files, items, missing, brand })
+}
+
+/// Length of a WAV / BWF recording from its header (data size / byte rate), without reading the
+/// sound itself. None for RF64 (over 4 GB) or anything unexpected.
+fn wav_duration(path: &Path) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut byte_rate = None;
+    // walk the chunks: a BWF has "bext" (and often large iXML) before "fmt " / "data"
+    for _ in 0..64 {
+        let mut ch = [0u8; 8];
+        f.read_exact(&mut ch).ok()?;
+        let len = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+        match &ch[0..4] {
+            b"fmt " => {
+                let mut fmt = [0u8; 12];
+                f.read_exact(&mut fmt).ok()?;
+                byte_rate = Some(u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]) as u64);
+                f.seek(SeekFrom::Current(len as i64 - 12 + (len % 2) as i64)).ok()?;
+            }
+            b"data" => {
+                let br = byte_rate.filter(|&b| b > 0)?;
+                return (len != u32::MAX as u64).then(|| len as f64 / br as f64);
+            }
+            _ => {
+                f.seek(SeekFrom::Current(len as i64 + (len % 2) as i64)).ok()?;
+            }
+        }
+    }
+    None
 }
 
 fn list_files(root: &Path) -> Result<Vec<CardFile>, String> {
@@ -420,25 +490,37 @@ pub enum Filter {
     All,
     Video,
     Photo,
+    Audio,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
     pub layout: Layout,
     pub filter: Filter,
-    /// Put videos and photos in two subfolders when the copy has both
+    /// Put videos, photos and sound in their own subfolders when the copy has more than one kind
     pub split: bool,
+    /// Flat layout: also copy clip sidecars (Sony M01.XML…) and the files that are not footage
+    /// ("other"). Off: footage only (video, photos, sound).
+    pub extras: bool,
     /// Item ids left out (already copied earlier)
     pub skip_items: HashSet<String>,
     /// Card-relative paths of "other" files left out (already copied earlier)
     pub skip_files: HashSet<String>,
     /// When set, only these item ids are copied (retrying failed clips)
     pub only_items: Option<HashSet<String>>,
-    /// Folder names used in flat layout: (videos, photos, other)
-    pub names: (String, String, String),
+    /// Folder names used in flat layout
+    pub names: DirNames,
     /// Folder for what is not footage (checksum lists, reports, video clip sidecars such as
     /// Sony M01.XML), so the copy's own level holds footage only. Empty: sidecars stay with clips.
     pub aux: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DirNames {
+    pub video: String,
+    pub photo: String,
+    pub audio: String,
+    pub other: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -456,8 +538,22 @@ pub fn item_selected(inv: &Inventory, sel: &Selection, idx: usize) -> bool {
         Filter::All => true,
         Filter::Video => it.kind == ItemKind::Video,
         Filter::Photo => it.kind == ItemKind::Photo,
+        Filter::Audio => it.kind == ItemKind::Audio,
     };
     kind_ok && sel.only_items.as_ref().is_none_or(|only| only.contains(&it.id))
+}
+
+/// Files of an item that this copy takes: all of them, except clip sidecars when only footage
+/// is copied in the flat layout. A folder clip (RED .RDC, image sequence) always keeps its folder whole.
+pub fn item_files(inv: &Inventory, sel: &Selection, idx: usize) -> Vec<usize> {
+    let it = &inv.items[idx];
+    let keep_all = sel.layout == Layout::Mirror || sel.extras || it.folder.is_some();
+    it.files.iter().copied().filter(|&f| keep_all || inv.files[f].kind != FileKind::Sidecar).collect()
+}
+
+/// Does this copy take the card's "other" files (not footage, not camera bookkeeping)?
+pub fn takes_other(sel: &Selection) -> bool {
+    sel.layout == Layout::Mirror || (sel.extras && sel.filter == Filter::All && sel.only_items.is_none())
 }
 
 /// Where each file goes. `taken` holds lower-cased paths that already exist in the copy
@@ -485,17 +581,18 @@ pub fn plan(inv: &Inventory, sel: &Selection, taken: &HashSet<String>) -> Vec<Pl
     let chosen: Vec<usize> = (0..inv.items.len())
         .filter(|&i| item_selected(inv, sel, i) && !sel.skip_items.contains(&inv.items[i].id))
         .collect();
-    let has_v = inv.items.iter().enumerate().any(|(i, it)| it.kind == ItemKind::Video && item_selected(inv, sel, i));
-    let has_p = inv.items.iter().enumerate().any(|(i, it)| it.kind == ItemKind::Photo && item_selected(inv, sel, i));
-    let split = sel.split && has_v && has_p;
+    let has = |k: ItemKind| inv.items.iter().enumerate().any(|(i, it)| it.kind == k && item_selected(inv, sel, i));
+    let kinds = [ItemKind::Video, ItemKind::Photo, ItemKind::Audio].into_iter().filter(|&k| has(k)).count();
+    let split = sel.split && kinds > 1;
     for &i in &chosen {
         let it = &inv.items[i];
         let prefix = match (split, it.kind) {
-            (true, ItemKind::Video) => format!("{}/", sel.names.0),
-            (true, ItemKind::Photo) => format!("{}/", sel.names.1),
+            (true, ItemKind::Video) => format!("{}/", sel.names.video),
+            (true, ItemKind::Photo) => format!("{}/", sel.names.photo),
+            (true, ItemKind::Audio) => format!("{}/", sel.names.audio),
             _ => String::new(),
         };
-        for &f in &it.files {
+        for f in item_files(inv, sel, i) {
             let rel = &inv.files[f].rel;
             let wanted = match &it.folder {
                 // keep the clip folder and what is inside it
@@ -513,11 +610,11 @@ pub fn plan(inv: &Inventory, sel: &Selection, taken: &HashSet<String>) -> Vec<Pl
             push(f, wanted, &mut used);
         }
     }
-    // Unknown files: always kept, with their card path, unless the user asked for one kind only
-    if sel.filter == Filter::All && sel.only_items.is_none() {
+    // Unknown files, with their card path: only when asked for, and not when one kind only is copied
+    if takes_other(sel) {
         for (i, f) in inv.files.iter().enumerate() {
             if f.kind == FileKind::Other && !sel.skip_files.contains(&f.rel) {
-                push(i, format!("{}/{}", sel.names.2, f.rel), &mut used);
+                push(i, format!("{}/{}", sel.names.other, f.rel), &mut used);
             }
         }
     }
@@ -632,7 +729,12 @@ pub(crate) mod tests {
     }
 
     fn sel() -> Selection {
-        Selection { split: true, names: ("视频".into(), "照片".into(), "其他".into()), ..Default::default() }
+        Selection {
+            split: true,
+            extras: true,
+            names: DirNames { video: "视频".into(), photo: "照片".into(), audio: "音频".into(), other: "其他".into() },
+            ..Default::default()
+        }
     }
 
     fn dests(inv: &Inventory, p: &[Planned]) -> Vec<String> {

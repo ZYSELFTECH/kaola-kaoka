@@ -175,6 +175,7 @@ fn html(s: &Summary, inv: &Inventory) -> String {
     // Key facts
     let videos = s.items.iter().filter(|i| i.kind == ItemKind::Video && i.copied).count();
     let photos = s.items.iter().filter(|i| i.kind == ItemKind::Photo && i.copied).count();
+    let audios = s.items.iter().filter(|i| i.kind == ItemKind::Audio && i.copied).count();
     let others = s.files.iter().filter(|f| f.item.is_none()).count();
     let skipped = s.items.iter().filter(|i| i.skipped).count();
     let mut content = vec![];
@@ -183,6 +184,9 @@ fn html(s: &Summary, inv: &Inventory) -> String {
     }
     if photos > 0 {
         content.push(fill(tr(l, "n_photos"), &[("n", photos.to_string())]));
+    }
+    if audios > 0 {
+        content.push(fill(tr(l, "n_audios"), &[("n", audios.to_string())]));
     }
     if others > 0 {
         content.push(fill(tr(l, "n_other"), &[("n", others.to_string())]));
@@ -248,19 +252,24 @@ fn html(s: &Summary, inv: &Inventory) -> String {
 
     // Clips and photos, with the camera's own thumbnails
     let mut budget = THUMB_BUDGET;
-    for kind in [ItemKind::Video, ItemKind::Photo] {
+    for kind in [ItemKind::Video, ItemKind::Photo, ItemKind::Audio] {
         let list: Vec<_> = s.items.iter().filter(|i| i.kind == kind).collect();
         if list.is_empty() {
             continue;
         }
-        let title = if kind == ItemKind::Video { tr(l, "videos") } else { tr(l, "photos") };
+        let title = match kind {
+            ItemKind::Video => tr(l, "videos"),
+            ItemKind::Photo => tr(l, "photos"),
+            ItemKind::Audio => tr(l, "audios"),
+        };
+        let timed = kind != ItemKind::Photo;
         let _ = write!(
             h,
             "<section class=\"panel\"><h2>{} <span class=\"num\">{}</span></h2><table><thead><tr><th></th><th>{}</th>{}<th class=\"r\">{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
             esc(title),
             list.len(),
             esc(tr(l, "col_name")),
-            if kind == ItemKind::Video { format!("<th>{}</th>", esc(tr(l, "col_dur"))) } else { String::new() },
+            if timed { format!("<th>{}</th>", esc(tr(l, "col_dur"))) } else { String::new() },
             esc(tr(l, "col_size")),
             esc(tr(l, "col_status")),
             esc(tr(l, "col_path")),
@@ -290,7 +299,7 @@ fn html(s: &Summary, inv: &Inventory) -> String {
                 "<tr><td>{img}</td><td><b>{}</b><br><span class=\"mono\" style=\"color:var(--muted)\">{}</span></td>{}<td class=\"r num\">{}</td><td><span class=\"st {cls}\">{}</span></td><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>",
                 esc(&it.name),
                 esc(&meta),
-                if kind == ItemKind::Video { format!("<td class=\"num\">{}</td>", it.duration_s.map(clock).unwrap_or_default()) } else { String::new() },
+                if timed { format!("<td class=\"num\">{}</td>", it.duration_s.map(clock).unwrap_or_default()) } else { String::new() },
                 esc(&hb(l, it.bytes)),
                 esc(st),
                 esc(it.dest.as_deref().unwrap_or("")),
@@ -308,6 +317,21 @@ fn html(s: &Summary, inv: &Inventory) -> String {
             let _ = write!(h, "<li>{}　{}</li>", esc(&f.dest), esc(&hb(l, f.size)));
         }
         h.push_str("</ul></section>");
+    }
+
+    // Footage only: what was left on the card
+    if !s.left_out.is_empty() {
+        let _ = write!(
+            h,
+            "<section class=\"panel\"><details><summary>{} <span class=\"num\">{}</span>　{}</summary><ul class=\"list mono\">",
+            esc(tr(l, "left_out")),
+            s.left_out.len(),
+            esc(tr(l, "left_out_note"))
+        );
+        for f in &s.left_out {
+            let _ = write!(h, "<li>{}</li>", esc(f));
+        }
+        h.push_str("</ul></details></section>");
     }
 
     // Camera bookkeeping left on the card (flat layout)

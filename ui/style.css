@@ -438,6 +438,7 @@ main {
   display: grid; place-items: center;
   color: var(--faint); font-size: 12px; font-weight: 600;
 }
+.thumb .noimg.wave svg { width: 36%; height: 36%; }
 .thumb .ext, .thumb .dur {
   position: absolute; bottom: 6px;
   height: 18px; padding: 0 6px;

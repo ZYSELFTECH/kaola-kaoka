@@ -129,9 +129,10 @@ pub struct Duplicates {
 }
 
 /// Looks in `dest_root` (one level of folders) for earlier copies of this card.
-/// `candidates` are the item ids about to be copied; `with_other`: the card's "other" files are
-/// copied too (whole card). Returns the folder with the most matches.
-pub fn find_duplicates(dest_root: &Path, inv: &Inventory, candidates: &[String], with_other: bool) -> Option<Duplicates> {
+/// `candidates` are the item ids about to be copied; only the files `sel` takes are compared
+/// (footage only: a clip without its sidecar is already there). Returns the folder with the most matches.
+pub fn find_duplicates(dest_root: &Path, inv: &Inventory, sel: &crate::plan::Selection, candidates: &[String]) -> Option<Duplicates> {
+    let with_other = crate::plan::takes_other(sel);
     let card_id = inv.card.identity();
     let rd = fs::read_dir(dest_root).ok()?;
     let mut best: Option<Duplicates> = None;
@@ -162,7 +163,7 @@ pub fn find_duplicates(dest_root: &Path, inv: &Inventory, candidates: &[String],
         let mut fresh = vec![];
         for id in candidates {
             let Some(ix) = inv.item_by_id(id) else { continue };
-            let all = inv.items[ix].files.iter().all(|&fi| {
+            let all = crate::plan::item_files(inv, sel, ix).into_iter().all(|fi| {
                 let f = &inv.files[fi];
                 present(&f.rel, f.size, f.mtime_secs())
             });

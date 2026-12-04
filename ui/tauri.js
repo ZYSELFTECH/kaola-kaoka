@@ -49,6 +49,7 @@ function tauriBackend() {
         thumbRel: it.thumb,
       })),
       other: { files: other.length, bytes: other.reduce((a, f) => a + f.size, 0) },
+      total: inv.files.reduce((a, f) => a + f.size, 0),
     };
   }
 
@@ -108,6 +109,8 @@ function tauriBackend() {
       verify: job.verify,
       filter: job.filter || "all",
       split: job.split !== false,
+      layout: job.layout || "flat",
+      extras: !!job.extras,
       skip_items: job.skip || [],
       skip_files: job.append_to && lastDup && lastDup.folder === job.append_to ? lastDup.other_files : [],
       only_items: retry || job.partial ? job.items : null,

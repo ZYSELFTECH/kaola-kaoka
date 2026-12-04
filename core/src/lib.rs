@@ -80,9 +80,12 @@ pub struct Job {
     pub layout: Layout,
     #[serde(default)]
     pub filter: Filter,
-    /// Videos and photos in two subfolders when the copy has both
+    /// Videos, photos and sound in their own subfolders when the copy has more than one kind
     #[serde(default = "default_true")]
     pub split: bool,
+    /// Flat layout: also copy clip sidecars and the card's other files. Off: footage only.
+    #[serde(default = "default_true")]
+    pub extras: bool,
     /// Item ids already copied earlier, left out
     #[serde(default)]
     pub skip_items: Vec<String>,
@@ -129,6 +132,7 @@ impl Job {
             layout: Layout::Flat,
             filter: Filter::All,
             split: true,
+            extras: true,
             skip_items: vec![],
             skip_files: vec![],
             only_items: None,
@@ -143,10 +147,16 @@ impl Job {
             layout: self.layout,
             filter: self.filter,
             split: self.split,
+            extras: self.extras,
             skip_items: self.skip_items.iter().cloned().collect(),
             skip_files: self.skip_files.iter().cloned().collect(),
             only_items: self.only_items.as_ref().map(|v| v.iter().cloned().collect()),
-            names: (tr(lg, "dir_video").into(), tr(lg, "dir_photo").into(), tr(lg, "dir_other").into()),
+            names: plan::DirNames {
+                video: tr(lg, "dir_video").into(),
+                photo: tr(lg, "dir_photo").into(),
+                audio: tr(lg, "dir_audio").into(),
+                other: tr(lg, "dir_other").into(),
+            },
             aux: tr(lg, "dir_aux").into(),
         }
     }
@@ -226,6 +236,9 @@ pub struct Summary {
     pub source_changes: Vec<String>,
     /// Clips listed by the camera that were not copied (missing on the card)
     pub missing: Vec<String>,
+    /// Card files left on the card because only footage was asked for (clip sidecars, other files)
+    #[serde(default)]
+    pub left_out: Vec<String>,
     /// 1 for the first copy into the folder, 2 when adding to it…
     pub session: u32,
     pub level: Level,
@@ -271,9 +284,12 @@ pub fn scan(source: &Path) -> Result<Inventory, String> {
 /// Earlier copies of this card in `dest_root`, for the items the job would copy.
 pub fn check_duplicates(job: &Job, inv: &Inventory, dest_root: &Path) -> Option<Duplicates> {
     let sel = job.selection();
+    // a whole-card backup always goes to a new folder of its own
+    if sel.layout == Layout::Mirror {
+        return None;
+    }
     let ids: Vec<String> = (0..inv.items.len()).filter(|&i| plan::item_selected(inv, &sel, i)).map(|i| inv.items[i].id.clone()).collect();
-    let with_other = sel.filter == Filter::All && sel.only_items.is_none();
-    history::find_duplicates(dest_root, inv, &ids, with_other)
+    history::find_duplicates(dest_root, inv, &sel, &ids)
 }
 
 /// Free space on the volume holding `path`.
@@ -462,6 +478,23 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
         }
     }
 
+    // Whole-card backup: the card's folders too, empty ones included (the files made the others)
+    if job.layout == Layout::Mirror && !cancelled {
+        let walker = walkdir::WalkDir::new(&job.source)
+            .follow_links(false)
+            .min_depth(1)
+            .into_iter()
+            .filter_entry(|e| !plan::is_junk(&e.file_name().to_string_lossy()));
+        for e in walker.flatten().filter(|e| e.file_type().is_dir()) {
+            let Ok(rel) = e.path().strip_prefix(&job.source) else { continue };
+            for d in &dest_dirs {
+                if let Err(err) = fs::create_dir_all(d.join(rel)) {
+                    emit(Event::Log { level: "warn".into(), message: format!("{}：{err}", d.join(rel).display()) });
+                }
+            }
+        }
+    }
+
     let source_changes = if cancelled { vec![] } else { source_changes(lg, &job.source, &inv, &planned, &results) };
     for c in &source_changes {
         emit(Event::Log { level: "error".into(), message: c.clone() });
@@ -473,6 +506,23 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
     for m in &missing {
         emit(Event::Log { level: "error".into(), message: fill(tr(lg, "msg_missing_clip"), &[("p", m.clone())]) });
     }
+
+    // What "footage only" left on the card: sidecars of the copied clips, the other files
+    let planned_files: HashSet<usize> = planned.iter().map(|p| p.file).collect();
+    let left_out: Vec<String> = inv
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| {
+            !planned_files.contains(i)
+                && match f.kind {
+                    FileKind::Sidecar => f.item.is_some_and(|it| plan::item_selected(&inv, &sel, it) && !sel.skip_items.contains(&inv.items[it].id)),
+                    FileKind::Other => sel.filter == Filter::All && sel.only_items.is_none() && !sel.skip_files.contains(&f.rel),
+                    _ => false,
+                }
+        })
+        .map(|(_, f)| f.rel.clone())
+        .collect();
 
     let items = item_statuses(&inv, &sel, &planned, &results);
     let finished = Local::now();
@@ -505,6 +555,7 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
         reports: vec![],
         source_changes,
         missing,
+        left_out,
         session,
         level,
         ok: false,

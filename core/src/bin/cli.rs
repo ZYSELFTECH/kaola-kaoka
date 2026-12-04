@@ -18,8 +18,9 @@
 //!   --name TEMPLATE       folder name template, e.g. "{短日期}_{机型}_{卷号}" (default "{日期}_{项目}_{卡名}")
 //!   --verify fast|full    fast (default) or full read-back
 //!   --reread              read the card twice
-//!   --only video|photo    copy one kind only
-//!   --no-split            keep videos and photos in the same folder
+//!   --only video|photo|audio  copy one kind only
+//!   --footage-only        footage only: no clip sidecars (Sony M01.XML…), no other files
+//!   --no-split            keep videos, photos and sound in the same folder
 //!   --layout flat|mirror  flat (default) or an exact copy of the card's folders
 //!   --skip-duplicates     leave out clips already copied to the first destination, add the rest to that copy
 //!   --algo xxh64|xxh3|md5|sha1
@@ -35,7 +36,7 @@ use std::sync::atomic::AtomicBool;
 
 fn usage(msg: &str) -> ! {
     eprintln!("{msg}");
-    eprintln!("usage: kaola-cli <card> <dest> [dest…] [--project X] [--name TEMPLATE] [--verify fast|full] [--reread] [--only video|photo] [--no-split] [--layout flat|mirror] [--skip-duplicates] [--algo xxh64|xxh3|md5|sha1] [--lang zh|en] [--json]");
+    eprintln!("usage: kaola-cli <card> <dest> [dest…] [--project X] [--name TEMPLATE] [--verify fast|full] [--reread] [--only video|photo|audio] [--footage-only] [--no-split] [--layout flat|mirror] [--skip-duplicates] [--algo xxh64|xxh3|md5|sha1] [--lang zh|en] [--json]");
     eprintln!("       kaola-cli --scan <card> | --check-dups <card> <dest> | --reverify <folder>");
     eprintln!("       kaola-cli --stills <card> <out folder> [--at SECONDS] [--format jpg|tiff] [--lut FILE.cube] [--items ID,ID] [--json] [--events]");
     exit(2)
@@ -108,6 +109,7 @@ fn main() {
             "--json" => json = true,
             "--events" => events = true,
             "--skip-duplicates" => skip_dups = true,
+            "--footage-only" => job.extras = false,
             "--verify" => {
                 job.verify = match value("--verify").as_str() {
                     "fast" => Verify::Fast,
@@ -119,6 +121,7 @@ fn main() {
                 job.filter = match value("--only").as_str() {
                     "video" => Filter::Video,
                     "photo" => Filter::Photo,
+                    "audio" => Filter::Audio,
                     other => usage(&format!("unknown kind: {other}")),
                 }
             }

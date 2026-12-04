@@ -107,6 +107,22 @@ function makeMixedCard() {
       thumb: fakeThumb(20 + i * 18, i + 9),
     });
   }
+  for (let i = 1; i <= 3; i++) {
+    const seconds = 40 + rand() * 300;
+    items.push({
+      id: `Untitled/REC/ZOOM000${i}.WAV`,
+      name: `ZOOM000${i}`,
+      kind: "audio",
+      ext: "WAV",
+      duration: seconds,
+      res: "",
+      fps: "",
+      bytes: Math.round(seconds * 0.288 * MB),
+      files: 1,
+      time: DEMO_T0 + i * 700 + 20,
+      thumb: null,
+    });
+  }
   return {
     id: "card-Untitled",
     path: "/Volumes/Untitled",
@@ -144,11 +160,17 @@ function makeFx5MixCard() {
   return c;
 }
 
+// Everything on the card, camera bookkeeping included (what a whole-card backup copies)
+function withTotal(cards) {
+  for (const c of cards) c.total = c.items.reduce((a, i) => a + i.bytes, 0) + c.other.bytes + 3 * MB;
+  return cards;
+}
+
 const DEMO_CARDS = {
-  fx5: () => [makeFx5Card("A001C7KQ", "001", 30, 11)],
-  fx5mix: () => [makeFx5MixCard()],
-  mixed: () => [makeMixedCard()],
-  two: () => [makeFx5Card("A001C7KQ", "001", 30, 11), makeFx5Card("B002C3MX", "002", 12, 23)],
+  fx5: () => withTotal([makeFx5Card("A001C7KQ", "001", 30, 11)]),
+  fx5mix: () => withTotal([makeFx5MixCard()]),
+  mixed: () => withTotal([makeMixedCard()]),
+  two: () => withTotal([makeFx5Card("A001C7KQ", "001", 30, 11), makeFx5Card("B002C3MX", "002", 12, 23)]),
   none: () => [],
 };
 

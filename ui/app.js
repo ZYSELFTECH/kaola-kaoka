@@ -56,13 +56,14 @@ const ICON = {
   alert: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 4.5v4.2M8 11.3v.2"/><circle cx="8" cy="8" r="6.5"/></svg>',
   folder: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.5 1.6H13c.7 0 1.2.5 1.2 1.2v6c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z"/></svg>',
   card: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M5 2.5h7.5L16 6v11.5H5z"/><path d="M8 2.5v3M10.5 2.5v3M13 3.5v2"/></svg>',
+  wave: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 10v4M7 6v12M11 9v6M15 4v16M19 8v8"/></svg>',
   disk: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="5" width="15" height="10" rx="2"/><path d="M5.5 12h3"/><circle cx="14" cy="12" r=".8" fill="currentColor"/></svg>',
 };
 
 // ------------------------------------------------------------------ state
 
 const NAME_TEMPLATE = "{日期}_{项目}_{卡名}";
-const DEFAULT_SETTINGS = { dup: "ask", verify: "fast", split: true, naming: NAME_TEMPLATE, stillsDir: "copy", stillsFixed: null };
+const DEFAULT_SETTINGS = { copy: "footage", dup: "ask", verify: "fast", split: true, naming: NAME_TEMPLATE, stillsDir: "copy", stillsFixed: null };
 
 const S = {
   mode: store.get("mode", "copy"), // copy | stills (stills.js)
@@ -86,29 +87,37 @@ S.verify = S.settings.verify;
 
 const card = () => S.cards.find((c) => c.id === S.cardId) || null;
 
+const KINDS = ["video", "photo", "audio"];
+
 function kinds(c) {
   const v = c.items.filter((i) => i.kind === "video");
   const p = c.items.filter((i) => i.kind === "photo");
-  return { v, p, mixed: v.length > 0 && p.length > 0 };
+  const a = c.items.filter((i) => i.kind === "audio");
+  return { v, p, a, mixed: [v, p, a].filter((l) => l.length).length > 1 };
 }
 
-// Clips shown by the video/photo filter
+// Whole-card backup: everything on the card is copied, clips cannot be left out
+const wholeCard = () => S.settings.copy === "card";
+// Clips can be ticked and unticked
+const picking = () => S.phase === "idle" && !wholeCard();
+
+// Clips shown by the video/photo/audio filter
 function visibleItems() {
   const c = card();
   if (!c) return [];
-  if (S.filter === "video") return c.items.filter((i) => i.kind === "video");
-  if (S.filter === "photo") return c.items.filter((i) => i.kind === "photo");
+  if (!wholeCard() && KINDS.includes(S.filter)) return c.items.filter((i) => i.kind === S.filter);
   return c.items;
 }
 
 // Clips that will be copied: shown and ticked
 function selectedItems() {
+  if (wholeCard()) return visibleItems();
   return visibleItems().filter((i) => !S.unchecked.has(i.id));
 }
 
 // Some shown clips are left out: copy exactly the ticked ones (and not the card's "other" files)
 function isPartial() {
-  return visibleItems().some((i) => S.unchecked.has(i.id));
+  return !wholeCard() && visibleItems().some((i) => S.unchecked.has(i.id));
 }
 
 function resetPicks() {
@@ -133,14 +142,15 @@ function byFormat(items) {
     groups.get(key).items.push(it);
   }
   return [...groups.values()].sort((a, b) =>
-    (a.kind === "video" ? 0 : 1) - (b.kind === "video" ? 0 : 1) || b.items.length - a.items.length || a.ext.localeCompare(b.ext));
+    KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) || b.items.length - a.items.length || a.ext.localeCompare(b.ext));
 }
 
 function neededBytes() {
   const c = card();
   if (!c) return 0;
+  if (wholeCard()) return c.total;
   const base = selectedItems().reduce((a, i) => a + i.bytes, 0);
-  return base + (S.filter === "all" && !isPartial() ? c.other.bytes : 0);
+  return base + (S.settings.copy === "extras" && S.filter === "all" && !isPartial() ? c.other.bytes : 0);
 }
 
 // ------------------------------------------------------------------ folder name template
@@ -232,6 +242,7 @@ function renderSource() {
     const stats = [
       k.v.length ? `<span>${t("videos")} <b class="num">${k.v.length}</b></span>` : "",
       k.p.length ? `<span>${t("photos")} <b class="num">${k.p.length}</b></span>` : "",
+      k.a.length ? `<span>${t("audios")} <b class="num">${k.a.length}</b></span>` : "",
       c.other.files ? `<span>${t("others")} <b class="num">${c.other.files}</b></span>` : "",
       `<span><b class="num">${fmtBytes(total)}</b></span>`,
     ].join("");
@@ -323,8 +334,8 @@ function tileHTML(it) {
     skipped: `<span class="badge skipped">${t("st_skipped")}</span>`,
   }[state] || "";
   const bar = state === "copying" || state === "verifying" ? '<span class="bar"><i></i></span>' : "";
-  const over = it.kind === "video"
-    ? `<span class="dur num">${fmtClock(it.duration)}</span><span class="ext">${esc(it.ext)}</span>`
+  const over = it.kind === "video" || it.kind === "audio"
+    ? `${it.duration ? `<span class="dur num">${fmtClock(it.duration)}</span>` : ""}<span class="ext">${esc(it.ext)}</span>`
     : "";
   const meta = it.kind === "video" ? `${esc(it.res)}${EM}${esc(it.fps)}` : esc(it.ext);
   // thumbnails come as data: URLs (demo) or are read from the card when the tile scrolls into view
@@ -332,9 +343,11 @@ function tileHTML(it) {
     ? `<img src="${esc(it.thumb)}" alt="" draggable="false">`
     : it.thumbRel
       ? `<img data-thumb="${esc(it.id)}" alt="" draggable="false">`
-      : `<span class="noimg">${esc(it.ext)}</span>`;
-  const off = idle && S.unchecked.has(it.id);
-  const pick = idle ? `<span class="pick">${ICON.check}</span>` : "";
+      : it.kind === "audio"
+        ? `<span class="noimg wave">${ICON.wave}</span>`
+        : `<span class="noimg">${esc(it.ext)}</span>`;
+  const off = picking() && S.unchecked.has(it.id);
+  const pick = picking() ? `<span class="pick">${ICON.check}</span>` : "";
   return `<div class="tile ${state}${off ? " off" : ""}" data-id="${esc(it.id)}">
     <div class="thumb">${img}${over}${badge}${bar}${pick}</div>
     <div class="tile-name">${esc(it.name)}</div>
@@ -361,8 +374,8 @@ function groupPick(g) {
 }
 
 function groupHeadHTML(g, ix) {
-  const st = S.phase === "idle" ? groupPick(g) : "";
-  const pick = S.phase === "idle" ? `<span class="pick">${st === "some" ? ICON.dash : ICON.check}</span>` : "";
+  const st = picking() ? groupPick(g) : "";
+  const pick = picking() ? `<span class="pick">${st === "some" ? ICON.dash : ICON.check}</span>` : "";
   return `<div class="group-head ${st}" data-group="${ix}">${pick}<span class="name">${esc(g.ext)}</span><span class="num">${t("n_items", { n: g.items.length })}${EM}${fmtBytes(g.items.reduce((a, i) => a + i.bytes, 0))}</span></div>`;
 }
 
@@ -377,17 +390,16 @@ function renderClipsHead() {
   const shown = visibleItems();
   const sel = selectedItems();
   const bytes = sel.reduce((a, i) => a + i.bytes, 0);
-  const title = k.mixed
-    ? `<div class="seg" id="filter">
-        <button data-f="all" class="${S.filter === "all" ? "on" : ""}"${busy() ? " disabled" : ""}>${t("all")}<span class="count num">${c.items.length}</span></button>
-        <button data-f="video" class="${S.filter === "video" ? "on" : ""}"${busy() ? " disabled" : ""}>${t("only_video")}<span class="count num">${k.v.length}</span></button>
-        <button data-f="photo" class="${S.filter === "photo" ? "on" : ""}"${busy() ? " disabled" : ""}>${t("only_photo")}<span class="count num">${k.p.length}</span></button>
-      </div>`
-    : `<span class="title">${k.p.length ? t("photos") : t("videos")} <span class="num">${c.items.length}</span></span>`;
+  const fb = (f, label, n) =>
+    `<button data-f="${f}" class="${S.filter === f ? "on" : ""}"${busy() ? " disabled" : ""}>${label}<span class="count num">${n}</span></button>`;
+  const title = k.mixed && !wholeCard()
+    ? `<div class="seg" id="filter">${fb("all", t("all"), c.items.length)}${k.v.length ? fb("video", t("only_video"), k.v.length) : ""}${
+        k.p.length ? fb("photo", t("only_photo"), k.p.length) : ""}${k.a.length ? fb("audio", t("only_audio"), k.a.length) : ""}</div>`
+    : `<span class="title">${k.mixed ? t("all") : k.p.length ? t("photos") : k.a.length ? t("audios") : t("videos")} <span class="num">${c.items.length}</span></span>`;
   const view = `<div class="seg" id="viewSeg">${[["time", t("view_time")], ["format", t("view_format")]]
     .map(([v, label]) => `<button data-v="${v}" class="${S.view === v ? "on" : ""}">${label}</button>`)
     .join("")}</div>`;
-  const idle = S.phase === "idle";
+  const idle = picking();
   const count = idle && sel.length < shown.length ? t("n_selected", { n: sel.length, total: shown.length }) : t("n_items", { n: sel.length });
   const all = idle && shown.length
     ? `<button class="btn quiet small" id="pickAll">${sel.length === shown.length ? t("select_none") : t("select_all")}</button>`
@@ -417,7 +429,7 @@ function renderClips() {
   const c = card();
   const grid = $("grid");
   renderClipsHead();
-  grid.classList.toggle("picking", S.phase === "idle");
+  grid.classList.toggle("picking", picking());
   grid.onclick = onGridClick;
   if (!c) {
     grid.innerHTML = "";
@@ -448,7 +460,7 @@ function setPicked(ids, on) {
 }
 
 function onGridClick(e) {
-  if (S.phase !== "idle") return;
+  if (!picking()) return;
   const gh = e.target.closest(".group-head[data-group]");
   if (gh) {
     const g = shownGroups()[+gh.dataset.group];
@@ -675,10 +687,13 @@ async function start() {
     folder_template: S.settings.naming,
     verify: S.verify,
     split: S.settings.split,
+    layout: wholeCard() ? "mirror" : "flat",
+    extras: S.settings.copy === "extras",
     skip: [],
     append_to: null,
   };
-  const dup = await api.checkDuplicates(job);
+  // a whole-card backup always makes a new folder of its own
+  const dup = wholeCard() ? null : await api.checkDuplicates(job);
   if (dup && dup.dup.length) {
     if (S.settings.dup === "skip") {
       job.skip = dup.dup;
@@ -885,6 +900,7 @@ function openSettings() {
   const { root, close } = sheet(`
     <h2>${t("settings")}</h2>
     <div class="rows">
+      <div class="row"><span class="k">${t("set_copy")}</span>${seg("copy", [["footage", t("set_copy_footage")], ["extras", t("set_copy_extras")], ["card", t("set_copy_card")]])}</div>
       <div class="row"><span class="k">${t("set_dup")}</span>${seg("dup", [["ask", t("set_dup_ask")], ["skip", t("set_dup_skip")]])}</div>
       <div class="row"><span class="k">${t("set_verify")}</span>${seg("verify", [["fast", t("fast")], ["full", t("full")]])}</div>
       <div class="row"><span class="k">${t("set_split")}</span>${seg("split", [["true", t("set_split_on")], ["false", t("set_split_off")]])}</div>
@@ -916,6 +932,12 @@ function openSettings() {
       g.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
       if (key === "verify" && S.phase === "idle") {
         S.verify = raw;
+        renderDock();
+      }
+      if (key === "copy" && S.phase === "idle" && S.mode !== "stills") {
+        S.filter = "all";
+        renderClips();
+        renderDest();
         renderDock();
       }
     }));
