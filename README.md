@@ -15,7 +15,7 @@
 
 ## 下载
 
-到 **[Releases 下载页](https://github.com/ZYSELFTECH/kaola-kaoka/releases)** 下载最新的 `考拉考卡-x.y.z-mac-arm64.zip`，解压后把「考拉考卡.app」拖进「应用程序」。
+到 **[Releases 下载页](https://github.com/ZYSELFTECH/kaola-kaoka/releases)** 下载最新的 `kaola-kaoka-x.y.z-mac-arm64.zip`，解压后把「考拉考卡.app」拖进「应用程序」。
 
 - 需要 Apple 芯片（M 系列）的 Mac，macOS 12 或更新。
 - App 还没有苹果签名，第一次打开会被系统拦下：先双击一次，关掉提示，再到「系统设置 › 隐私与安全性」，在下方找到考拉考卡，点「仍要打开」。
