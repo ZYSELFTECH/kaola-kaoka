@@ -1,0 +1,41 @@
+name: 报告问题
+description: 拷卡、校验、静帧或界面出了问题
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你做了哪几步，看到了什么，本来应该是什么样。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 考拉考卡版本
+      description: 设置 › 关于 里能看到。
+      placeholder: "0.1.0"
+  - type: input
+    id: card
+    attributes:
+      label: 相机和卡
+      placeholder: "Sony FX5，CFexpress A 160 GB，X-OCN LT"
+  - type: dropdown
+    id: target
+    attributes:
+      label: 拷到哪里
+      options:
+        - 本机硬盘
+        - 移动硬盘
+        - NAS / 网络共享盘
+        - 其他
+  - type: input
+    id: mac
+    attributes:
+      label: Mac 和系统版本
+      placeholder: "MacBook Pro M3，macOS 15.2"
+  - type: textarea
+    id: shots
+    attributes:
+      label: 截图或报告
+      description: 可以把出错时的截图、拷贝文件夹 `_附属文件/` 里的报告拖进来。

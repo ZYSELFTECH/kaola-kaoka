@@ -1,95 +1,79 @@
 <p align="center">
-  <img src="src-tauri/icons/128x128.png" width="96" alt="Bandua logo">
+  <img src="src-tauri/icons/128x128.png" width="96" alt="考拉考卡">
 </p>
 
-<h1 align="center">Bandua</h1>
-<p align="center"><b>by Domingo Olmo Martin</b></p>
+<h1 align="center">考拉考卡</h1>
+
+<p align="center">轻量的 Mac 拷卡软件，主要为 Sony FX5 素材打造。拷完校验，出 MHL 清单和报告；顺手给 XAVC 素材导出静帧。</p>
+
 <p align="center">
-  <b>English</b> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshot-dark.png">
+    <img src="docs/images/screenshot-light.png" width="860" alt="考拉考卡界面">
+  </picture>
 </p>
 
-Bandua offloads camera cards to several drives at once, checks every copy against the source with a hash, and writes a log, an MHL and a PDF report you can hand to the editor or the lab.
+## 下载
 
-Free, for Windows and macOS. Interface and reports in English, French and Spanish.
+到 **[Releases 下载页](https://github.com/ZYSELFTECH/kaola-kaoka/releases)** 下载最新的 `考拉考卡-x.y.z-mac-arm64.zip`，解压后把「考拉考卡.app」拖进「应用程序」。
 
-> Bandua is a protective deity of the western Iberian Peninsula. Here, it watches over your footage.
+- 需要 Apple 芯片（M 系列）的 Mac，macOS 12 或更新。
+- App 还没有苹果签名，第一次打开会被系统拦下：先双击一次，关掉提示，再到「系统设置 › 隐私与安全性」，在下方找到考拉考卡，点「仍要打开」。
 
-<p align="center"><img src="docs/screenshots/offload_en.png" width="860" alt="Offload in progress"></p>
+## 拷卡
 
-## Download
+- **自动认卡**：插上卡就出现，显示每条片段的缩略图、时长、分辨率和帧率。认识索尼卡的目录（`*_CINE`、`XDROOT`、`M4ROOT`），X-OCN 和 XAVC 都行。
+- **拷出来摊平**：所有片段放进同一个文件夹，不用一层层点进去；校验清单、报告等附属文件统一放 `_附属文件/`。
+- **可以只拷一部分**：默认全选，可单选、Shift 连选、按格式整组选。
+- **三档校验**
+  - 快速（默认）：读一遍卡，边拷边算校验码，核对大小和数量。
+  - 严谨：再把硬盘上的每个文件完整读回来核对。
+  - 补校验：事后对已经拷好的文件夹补做严谨校验，不需要卡还插着。
+- **重复素材**：拷过的片段会提醒，可选「跳过重复的」或「全部重新拷」。
+- **文件夹命名**：可以在设置里改模板，比如 `{日期}_{项目}_{卡名}`。
+- **报告**：每次拷完生成 MHL 校验清单和网页报告。
 
-Go to the **[Releases page](https://github.com/tetsujin28/bandua/releases)** and pick the file for your computer:
+### 不会丢素材的做法
 
-| System | File |
-|---|---|
-| Windows (no install) | `Bandua_x.y.z_portable.exe` |
-| Windows (installer) | `Bandua_x.y.z_x64-setup.exe` or `.msi` |
-| macOS (Intel and Apple Silicon) | `Bandua_x.y.z_universal.dmg` |
+- 先写成临时文件，核对通过才改成正式名字；没通过的标成「.校验失败」，不会留下看着完整的半截文件。
+- 拷之前和拷之后都检查卡上的文件有没有变。
+- 已有的文件永远不覆盖，重名自动加 `_2`。
+- 只读卡，不往卡上写任何东西，也不会格式化卡。
 
-**First launch.** The app is not signed yet, so your system will warn you once:
-- **Windows**: click "More info", then "Run anyway".
-- **macOS**: double-click the app, then close the blocking message. Open System Settings > Privacy & Security, scroll down to the Security section and click "Open Anyway" next to the app's name, then confirm with your session password (asked only once). If the button does not appear, open Terminal and type `xattr -dr com.apple.quarantine ` followed by the app dragged onto the window.
+## 静帧
 
-Your browser may also flag the download as unusual or dangerous: this is common for new, unsigned apps. Keep the file from the downloads panel, and if in doubt, check it on [VirusTotal](https://www.virustotal.com).
+给 XAVC S / XAVC HS 这类 MP4 素材每条导出一张静帧，不用打开剪辑软件。
 
-## What it does
+- 按设定的秒数取帧，超过片长就取最后一帧。
+- 导出 JPG 或 16 位 TIFF。
+- 颜色可以保留 Log 原样，或者套自己添加的 LUT（.cube）。
+- 默认存进这张卡的拷贝文件夹里的 `静帧/`，也可以在设置里改成固定位置。
+- X-OCN（RAW）暂不支持导出静帧。
 
-- **Copies in a single pass** to 1, 2 or more destinations at the same time.
-- **Verifies every copy** by reading it back from the destination drive and comparing hashes (xxHash64 by default, XXH3, MD5 or SHA-1). The read-back bypasses the system cache, so the drive itself is checked, not a copy in memory. A file only gets its final name once it is verified.
-- **Reads the card a second time** (optional, on by default) to catch a faulty card reader, cable or card.
-- **Watches the card during the offload**: a file that changes, appears or disappears marks the offload as failed, so you never format a card that was still being written to.
-- **Creates a dated folder** on each destination, such as `2026-11-06_1633_PROJECT_D03_A_A003`.
-- **Copies the card exactly as it is**: RED (.RDM / .RDC), ARRI (ARRIRAW, MXF, ProRes), Blackmagic (BRAW), Sony, Canon, GoPro, DJI… without system junk files.
-- **Recognises clips** to list them properly in the report (one RED .RDC folder = one clip).
-- **Writes 4 reports** in each dated folder: a PDF report, a text log, an MHL file (readable by Silverstack, ShotPut, Hedge…) and a JSON file.
-- **Re-verifies** an existing folder from its MHL, before you format a card or deliver a drive: progress, a status for each clip (verified, damaged, missing), files added to the folder are flagged, and a PDF report and a log are written next to the MHL.
-- **Checks free space** and warns you before starting.
-- **"New offload" button** to chain cards: destinations and project info are kept.
+## 反馈问题
 
-## How to use it
+遇到问题或有想要的功能，请到 **[Issues](https://github.com/ZYSELFTECH/kaola-kaoka/issues)** 提。报问题时写上考拉考卡版本、相机和卡的型号、拷到哪里（本机硬盘 / 移动硬盘 / NAS），以及出错时的截图。
 
-1. Click **Source** and select the card.
-2. Add one or more **destinations**.
-3. Fill in the project, shoot day, camera and card (the card number is filled automatically from the clip names).
-4. Click **Start offload**. The ring shows how much of the card is copied, then "verifying / wait" while the last checks run.
-5. Wait for the ring to turn green and the **CARD VERIFIED** banner before formatting the card. Click a destination to open the copied folder.
+## 已知限制
 
-To check a drive later (before formatting a card, or when delivering a drive), click **Re-verify an MHL** and pick the `.mhl` file in the dated folder.
+- 目前只有 Mac 版。
+- 主要在 Sony FX5 的卡上测过，其他相机的卡可能认不全；认不出的文件会照原样拷到「其他/」，不会漏。
+- 校验清单是 MHL 1.1，还不是 ASC MHL v2。
 
-The **[full user guide](docs/GUIDE.md)** walks through every screen, the reports, re-verification and what to do when something goes wrong.
+## 从源码构建
 
-## Screenshots
+需要 Rust（[rustup.rs](https://rustup.rs)）和 Tauri 命令行工具（`cargo install tauri-cli --version "^2"`）。
 
-<table>
-  <tr>
-    <td width="62%"><img src="docs/screenshots/verified_en.png" alt="Card verified"><br><sub>Card verified</sub></td>
-    <td width="38%"><img src="docs/screenshots/report_en.png" alt="PDF report given to the editor or the lab"><br><sub>PDF report given to the editor or the lab</sub></td>
-  </tr>
-</table>
-
-## Build from source
-
-Requires [Rust](https://rustup.rs). No npm needed.
-
-```
-cargo install tauri-cli --version "^2" --locked
-cd src-tauri
-cargo tauri dev      # run
-cargo tauri build    # build installers
+```bash
+cargo test -p kaola-core        # 引擎测试
+tools/build_ffmpeg.sh           # 只需一次：编译打包用的精简版 ffmpeg
+cd src-tauri && cargo tauri build --bundles app
 ```
 
-Every published Release builds the Windows and macOS files automatically with GitHub Actions.
+产物在 `target/release/bundle/macos/考拉考卡.app`。代码结构和开发约定见 [CLAUDE.md](CLAUDE.md)。
 
-Project layout: `core/` (copy, hash, reports engine, in Rust), `src-tauri/` (desktop app), `ui/` (interface, plain HTML/CSS/JS).
+## 致谢与许可
 
-## Sister apps
-
-- [Lugus Transfer](https://github.com/tetsujin28/lugus-transfer): send footage from one computer to another with a link and a code, verified on arrival.
-- [Bandua MHL Companion](https://github.com/tetsujin28/bandua-mhl-companion): check received footage against its MHL.
-- [Ataecina](https://github.com/tetsujin28/ataecina): recover and repair lost footage.
-
-## License and disclaimer
-
-© 2026 Domingo Olmo Martin. Released under the [MIT License](LICENSE).
-
-Bandua is provided "as is", without any warranty. It helps you copy and verify media but does not replace your own checks and backup procedures. The author cannot be held responsible for any loss or corruption of data, or for any damage resulting from the use of the software. **Never format a card before checking that every copy is complete and readable.**
+- 考拉考卡基于 Domingo Olmo Martin 的开源拷卡软件 [Bandua](https://github.com/tetsujin28/bandua)（MIT 许可）改写，拷贝与校验的核心做法来自 Bandua。
+- 静帧功能使用 [FFmpeg](https://ffmpeg.org) 7.1.2，按 LGPL v2.1 编译（不含 GPL 和非自由组件），源码见 <https://ffmpeg.org/releases/ffmpeg-7.1.2.tar.xz>，编译脚本是 `tools/build_ffmpeg.sh`。
+- 考拉考卡本身使用 [MIT 许可](LICENSE)。

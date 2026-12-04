@@ -51,7 +51,7 @@
 
 ## 开发
 
-- 代码基于 Bandua v0.2.0（提交 79e7537，保留了原作者的 git 历史）。远程仓库叫 `upstream`，推送已禁用。我们的改动在 `kaola-v1` 分支；`main` 保持 Bandua 原样。Bandua 原作者的工作说明存档在 `docs/upstream-bandua-CLAUDE.md`，那是写给原作者的，不适用于本项目。
+- 代码基于 Bandua v0.2.0（提交 79e7537，保留了原作者的 git 历史）。Bandua 原仓库的远程叫 `upstream`，推送已禁用。我们的改动在 `kaola-v1` 分支，`main` 保持 Bandua 原样。我们自己的公开仓库是 https://github.com/ZYSELFTECH/kaola-kaoka（2026-12-05 建），远程叫 `origin`，本地 `kaola-v1` 推到那边的 `main`；用户在那里提 issue。下载包放 GitHub Releases（Apple 芯片、未签名，压缩包里附 ffmpeg 许可说明）。`.claude/launch.json` 含本机路径，不进 git。Bandua 原作者的工作说明存档在 `docs/upstream-bandua-CLAUDE.md`，那是写给原作者的，不适用于本项目。
 - Rust 装在 `~/.cargo`（用前 `export PATH="$HOME/.cargo/bin:$PATH"`）。引擎包名 `kaola-core`，测试：`cargo test -p kaola-core`。
 - 引擎结构（`core/src/`）：`card.rs` 读索尼 MEDIAPRO 认卡（`*_CINE/`、`XDROOT/`、`PRIVATE/M4ROOT/`，以及 FX5 录 XAVC 时放在卡根目录的 `M4ROOT/`，2026-11-23 真卡发现）；`plan.rs` 盘点文件（视频/照片/附属/缩略图/系统/其他）并决定拷贝路径（摊平、分流、重名加 `_2`）；`history.rs` 拷卡记录 `.kaola.json` 与查重；`naming.rs` 文件夹命名规则（界面预览在 `ui/app.js` 的 `renderName`，两边要一起改）；`lib.rs` 拷贝流程（快速/严谨两档、对账、补校验 `reverify_folder`）；`report.rs` MHL 1.1 + 网页报告；`still.rs` 导出静帧（调用 ffmpeg/ffprobe，`Tools::find` 依次找 `KAOLA_FFMPEG_DIR`、App 内、Homebrew、PATH；先写 `.名字.kaola-part` 再用硬链接改正式名，绝不覆盖，重名加 `_2`；片段的 `Item.stills` 标记能否导出，X-OCN 靠卡索引或 MXF 开头的 `videoCodec="X-OCN…"` 认出）；`tests.rs` 端到端测试。`hash.rs`、`rawio.rs` 来自 Bandua，未改。
 - 拷贝安全规则（来自 Bandua，必须保持）：先写 `.kaola-part`，核对通过才改正式名，否则改成 `.校验失败`；严谨模式绕过系统缓存回读；拷贝前后检查卡上文件是否变化；旧文件永不覆盖。新增情况都要配故障模拟测试。落盘用 `rawio::flush_to_disk`：网络共享盘（SMB/NAS）不支持 Mac 的强制落盘（F_FULLFSYNC，报 os error 45），自动退回普通 fsync（2026-11-23 拷到 NAS时发现）。

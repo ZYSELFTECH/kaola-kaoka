@@ -1,0 +1,11 @@
+name: 想要的功能
+description: 提建议或新功能
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: 想要什么
+      description: 在什么情况下会用到，希望它怎么做。
+    validations:
+      required: true
