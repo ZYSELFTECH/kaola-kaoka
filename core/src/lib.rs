@@ -258,13 +258,29 @@ impl Summary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Started { total_files: usize, total_bytes: u64, work_bytes: u64, folder_name: String },
+    Started {
+        total_files: usize,
+        total_bytes: u64,
+        work_bytes: u64,
+        folder_name: String,
+        /// What this copy takes of each clip (footage only leaves sidecars out): the interface
+        /// counts a clip as done when all of these are copied. Empty for a re-verification.
+        items: Vec<PlannedItem>,
+    },
     File { index: usize, rel: String, size: u64, item: Option<String> },
     Progress { done: u64, total: u64, phase: Phase, file_index: usize },
     FileResult { index: usize, result: FileResult },
     Log { level: String, message: String },
     Finished { summary: Box<Summary> },
     ReverifyFinished { report: ReverifyReport },
+}
+
+/// Files of one clip in this copy.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlannedItem {
+    pub id: String,
+    pub files: usize,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -409,7 +425,18 @@ pub fn run(job: &Job, cancel: &AtomicBool, emit: &mut dyn FnMut(Event)) -> Resul
     let readbacks = if job.verify == Verify::Full { n } else { 0 };
     let passes = 1 + readbacks + job.source_reread as u64;
     let work = total_bytes * passes;
-    emit(Event::Started { total_files: planned.len(), total_bytes, work_bytes: work, folder_name: fname.clone() });
+    let mut per_item: Vec<PlannedItem> = vec![];
+    let mut slot: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for p in &planned {
+        let Some(it) = inv.files[p.file].item else { continue };
+        let k = *slot.entry(it).or_insert_with(|| {
+            per_item.push(PlannedItem { id: inv.items[it].id.clone(), files: 0, bytes: 0 });
+            per_item.len() - 1
+        });
+        per_item[k].files += 1;
+        per_item[k].bytes += inv.files[p.file].size;
+    }
+    emit(Event::Started { total_files: planned.len(), total_bytes, work_bytes: work, folder_name: fname.clone(), items: per_item });
     emit(Event::Log {
         level: "info".into(),
         message: fill(
@@ -1084,7 +1111,7 @@ pub fn reverify_folder(folder: &Path, lang: &str, cancel: &AtomicBool, emit: &mu
         .collect();
     let total_bytes: u64 = sizes.iter().sum();
     let fname = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    emit(Event::Started { total_files: entries.len(), total_bytes, work_bytes: total_bytes, folder_name: fname });
+    emit(Event::Started { total_files: entries.len(), total_bytes, work_bytes: total_bytes, folder_name: fname, items: vec![] });
     emit(Event::Log {
         level: "info".into(),
         message: fill(

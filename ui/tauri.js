@@ -165,7 +165,8 @@ function tauriBackend() {
     if (!st) return;
     if (!ok) st.failed = true;
     st.done++;
-    if (st.done >= st.total) {
+    if (st.done >= st.total && !st.finished) {
+      st.finished = true;
       run.finishedItems++;
       emit({ type: "item", id, state: st.failed ? "error" : "done" });
     }
@@ -181,6 +182,11 @@ function tauriBackend() {
         // count clips when files can be matched to clips (always while copying), files otherwise
         run.byItem = run.kind === "copy" || run.destItem.size > 0;
         run.count = run.byItem ? run.perItem.size : e.total_files;
+        // the files this copy takes of each clip (footage only leaves the sidecars out)
+        for (const p of e.items || []) {
+          const st = run.perItem.get(p.id);
+          if (st) Object.assign(st, { total: p.files, bytes: p.bytes });
+        }
         const count = run.count;
         emit({
           type: run.kind === "reverify" ? "reverify_started" : "started",
@@ -231,6 +237,13 @@ function tauriBackend() {
       case "finished": {
         const s = e.summary;
         lastSummary = s;
+        // the engine's own verdict for every clip, so none is left showing "copying"
+        for (const it of s.items) {
+          const st = run.perItem.get(it.id);
+          if (!st || st.finished || !it.copied) continue;
+          st.finished = true;
+          emit({ type: "item", id: it.id, state: it.ok ? "done" : "error" });
+        }
         const failedIds = s.items.filter((i) => !i.ok && !i.skipped).map((i) => i.id);
         const problems = failedIds.length + s.missing.length + s.source_changes.length;
         const status = s.cancelled ? "cancelled" : s.ok ? "ok" : "error";

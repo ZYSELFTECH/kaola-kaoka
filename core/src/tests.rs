@@ -628,8 +628,17 @@ fn footage_only_leaves_sidecars_and_other_files() {
 
     let mut job = Job::new(&src, dests(&root, 1));
     job.extras = false;
-    let s = run(&job, &AtomicBool::new(false), &mut quiet()).unwrap();
+    let mut planned = vec![];
+    let s = run(&job, &AtomicBool::new(false), &mut |e| {
+        if let Event::Started { items, .. } = e {
+            planned = items;
+        }
+    })
+    .unwrap();
     assert!(s.success(), "{:?} {:?}", s.files.iter().filter(|f| !f.ok).collect::<Vec<_>>(), s.missing);
+    // the interface is told each clip's own file count: one (no sidecar), so it can mark it done
+    assert_eq!(planned.len(), 4);
+    assert!(planned.iter().all(|p| p.files == 1), "{planned:?}");
     assert_copies_match(&s);
     let dir = &s.dest_dirs[0];
     let mut copied: Vec<String> = WalkDir::new(dir)
